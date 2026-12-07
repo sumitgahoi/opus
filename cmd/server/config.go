@@ -11,6 +11,8 @@ import (
 	"opus/internal/auth"
 )
 
+const minJWTSecretBytes = 32
+
 // errUsage means the process was started without a configuration file or a music folder.
 var errUsage = errors.New("usage: server -config FILE | -root DIR [-db inventory.db] [-addr 0.0.0.0:80] [-scan-interval 15m]")
 
@@ -115,22 +117,25 @@ func parseConfig(path string, r io.Reader) (fileConfig, error) {
 	if cfg.Auth.JWTSecret == "" {
 		return fileConfig{}, fmt.Errorf("%s: jwt_secret is required", path)
 	}
+	if len(cfg.Auth.JWTSecret) < minJWTSecretBytes {
+		return fileConfig{}, fmt.Errorf("%s: jwt_secret must be at least %d bytes", path, minJWTSecretBytes)
+	}
 	if cfg.Auth.AuthMode == "" {
 		return fileConfig{}, fmt.Errorf("%s: auth_mode is required", path)
+	}
+	if cfg.Auth.AuthMode != "dev" && cfg.Auth.AuthMode != "off" {
+		return fileConfig{}, fmt.Errorf("%s: auth_mode must be dev or off", path)
 	}
 	return cfg, nil
 }
 
-// splitAuthorizedUsers keeps emails lowercased and other ids as written.
+// splitAuthorizedUsers trims ids and keeps them otherwise as written.
 func splitAuthorizedUsers(csv string) map[string]struct{} {
 	out := make(map[string]struct{})
 	for _, part := range strings.Split(csv, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
-		}
-		if strings.Contains(part, "@") {
-			part = strings.ToLower(part)
 		}
 		out[part] = struct{}{}
 	}

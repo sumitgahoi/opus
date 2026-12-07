@@ -123,8 +123,9 @@ no opaque session table on the request path. A user id in an action
 body is not the binding. `X-User-Id` is not an identity.
 - `POST /auth/dev/token` accepts `{"userId"}` when `auth_mode=dev`.
 Success is `{"accessToken","expiresAt"}` (`expiresAt` is unix
-seconds). Default lifetime is 30 days. When `auth_mode` is not `dev`,
-that route is `404`. A user id not in `authorized_users` is `403`.
+seconds). Default lifetime is 30 days. Only `dev` and `off` are valid
+`auth_mode` values; `off` disables minting (`404`). `jwt_secret` must be
+at least 32 bytes. A user id not in `authorized_users` is `403`.
 Missing or empty `userId` is `400`. There is no `POST /auth/session`.
 - Library routes (`/snapshot.json`, `/actions`, `/songs/{id}`,
 `/artwork/{hash}`) require `Authorization: Bearer <accessToken>`.

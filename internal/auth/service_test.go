@@ -1,7 +1,6 @@
 package auth
 
 import (
-	"strings"
 	"testing"
 	"time"
 )
@@ -105,6 +104,4 @@ func TestUserFromBearerRejects(t *testing.T) {
 	if _, err := svc2.UserFromBearer("Bearer " + tok2); err != ErrUnauthorized {
 		t.Fatalf("revoked allowlist: %v", err)
 	}
-
-	_ = strings.TrimSpace
 }
