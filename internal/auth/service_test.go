@@ -1,113 +1,110 @@
 package auth
 
 import (
-	"context"
-	"crypto"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/json"
-	"path/filepath"
+	"strings"
 	"testing"
 	"time"
-
-	"opus/internal/inventory"
 )
 
-func TestGoogleAndAppleIDTokens(t *testing.T) {
-	store, err := inventory.Open(filepath.Join(t.TempDir(), "inventory.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { store.Close() })
-	sessions := NewSessions(store.DB())
-	svc := New(sessions, Config{
-		GoogleClientID: "ios.google.client",
-		AppleClientIDs: map[string]struct{}{"app.hush.ios": {}},
-		AuthorizedUsers: map[string]struct{}{
-			"ada@example.com": {},
-			"apple.sub.1":     {},
-		},
-	})
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	svc.UseGoogleKeys(map[string]*rsa.PublicKey{"g1": &key.PublicKey})
-	svc.UseAppleKeys(map[string]*rsa.PublicKey{"a1": &key.PublicKey})
-	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	svc.Now = func() time.Time { return now }
-	sessions.now = svc.Now
-
-	googleTok := mustSign(t, key, "g1", map[string]any{
-		"iss":            "https://accounts.google.com",
-		"aud":            "ios.google.client",
-		"exp":            now.Add(time.Hour).Unix(),
-		"email":          "Ada@Example.com",
-		"email_verified": true,
-	})
-	userID, token, _, err := svc.SignInGoogle(context.Background(), googleTok)
-	if err != nil || userID != "ada@example.com" || token == "" {
-		t.Fatalf("google sign-in: user=%q token=%q err=%v", userID, token, err)
-	}
-	got, err := svc.UserFromBearer("Bearer " + token)
-	if err != nil || got != "ada@example.com" {
-		t.Fatalf("lookup = %q %v", got, err)
-	}
-
-	blocked := mustSign(t, key, "g1", map[string]any{
-		"iss":            "https://accounts.google.com",
-		"aud":            "ios.google.client",
-		"exp":            now.Add(time.Hour).Unix(),
-		"email":          "eve@example.com",
-		"email_verified": true,
-	})
-	if _, _, _, err := svc.SignInGoogle(context.Background(), blocked); err != ErrNotAllowlisted {
-		t.Fatalf("blocked google: %v", err)
-	}
-
-	appleTok := mustSign(t, key, "a1", map[string]any{
-		"iss":   "https://appleid.apple.com",
-		"aud":   "app.hush.ios",
-		"exp":   now.Add(time.Hour).Unix(),
-		"sub":   "apple.sub.1",
-		"email": "ada@example.com",
-	})
-	userID, _, _, err = svc.SignInApple(context.Background(), appleTok)
-	if err != nil || userID != "ada@example.com" {
-		t.Fatalf("apple email user=%q err=%v", userID, err)
-	}
-
-	appleSubOnly := mustSign(t, key, "a1", map[string]any{
-		"iss": "https://appleid.apple.com",
-		"aud": "app.hush.ios",
-		"exp": now.Add(time.Hour).Unix(),
-		"sub": "apple.sub.1",
-	})
-	userID, _, _, err = svc.SignInApple(context.Background(), appleSubOnly)
-	if err != nil || userID != "apple.sub.1" {
-		t.Fatalf("apple sub user=%q err=%v", userID, err)
+func testConfig(t *testing.T) Config {
+	t.Helper()
+	return Config{
+		JWTSecret:       "test-secret-at-least-32-bytes-long!!",
+		AuthMode:        "dev",
+		JWTIssuer:       "opus",
+		JWTAudience:     "opus-clients",
+		AccessTokenTTL:  30 * 24 * time.Hour,
+		AuthorizedUsers: map[string]struct{}{"ada": {}, "bea": {}},
 	}
 }
 
-func mustSign(t *testing.T, key *rsa.PrivateKey, kid string, claims map[string]any) string {
-	t.Helper()
-	hb, err := json.Marshal(map[string]string{"alg": "RS256", "kid": kid, "typ": "JWT"})
+func TestMintDevTokenAndBearer(t *testing.T) {
+	svc := New(testConfig(t))
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	svc.Now = func() time.Time { return now }
+
+	tok, exp, err := svc.MintDevToken("ada")
+	if err != nil || tok == "" {
+		t.Fatalf("mint: tok=%q err=%v", tok, err)
+	}
+	if !exp.Equal(now.Add(30 * 24 * time.Hour)) {
+		t.Fatalf("exp = %v", exp)
+	}
+	got, err := svc.UserFromBearer("Bearer " + tok)
+	if err != nil || got != "ada" {
+		t.Fatalf("bearer = %q %v", got, err)
+	}
+}
+
+func TestMintDevTokenRejects(t *testing.T) {
+	cfg := testConfig(t)
+	svc := New(cfg)
+	if _, _, err := svc.MintDevToken("eve"); err != ErrNotAllowlisted {
+		t.Fatalf("allowlist: %v", err)
+	}
+	if _, _, err := svc.MintDevToken(""); err != ErrInvalidToken {
+		t.Fatalf("empty: %v", err)
+	}
+	cfg.AuthMode = "production"
+	svc = New(cfg)
+	if _, _, err := svc.MintDevToken("ada"); err != ErrDevMintDisabled {
+		t.Fatalf("disabled: %v", err)
+	}
+}
+
+func TestUserFromBearerRejects(t *testing.T) {
+	svc := New(testConfig(t))
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	svc.Now = func() time.Time { return now }
+	tok, _, err := svc.MintDevToken("ada")
 	if err != nil {
 		t.Fatal(err)
 	}
-	cb, err := json.Marshal(claims)
+
+	if _, err := svc.UserFromBearer(""); err != ErrUnauthorized {
+		t.Fatalf("empty header: %v", err)
+	}
+	if _, err := svc.UserFromBearer("Bearer "); err != ErrUnauthorized {
+		t.Fatalf("empty token: %v", err)
+	}
+	if _, err := svc.UserFromBearer("Bearer " + tok + "x"); err != ErrUnauthorized {
+		t.Fatalf("bad sig: %v", err)
+	}
+
+	svc.Now = func() time.Time { return now.Add(40 * 24 * time.Hour) }
+	if _, err := svc.UserFromBearer("Bearer " + tok); err != ErrUnauthorized {
+		t.Fatalf("expired: %v", err)
+	}
+
+	// Wrong issuer/audience: mint under other settings, verify with defaults.
+	other := New(Config{
+		JWTSecret:       testConfig(t).JWTSecret,
+		AuthMode:        "dev",
+		JWTIssuer:       "other",
+		JWTAudience:     "opus-clients",
+		AccessTokenTTL:  time.Hour,
+		AuthorizedUsers: map[string]struct{}{"ada": {}},
+	})
+	other.Now = func() time.Time { return now }
+	badIss, _, err := other.MintDevToken("ada")
 	if err != nil {
 		t.Fatal(err)
 	}
-	header := base64.RawURLEncoding.EncodeToString(hb)
-	payload := base64.RawURLEncoding.EncodeToString(cb)
-	signed := header + "." + payload
-	sum := sha256.Sum256([]byte(signed))
-	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
+	if _, err := svc.UserFromBearer("Bearer " + badIss); err != ErrUnauthorized {
+		t.Fatalf("issuer: %v", err)
+	}
+
+	// Valid token but sub removed from allowlist after mint.
+	svc2 := New(testConfig(t))
+	svc2.Now = func() time.Time { return now }
+	tok2, _, err := svc2.MintDevToken("ada")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return signed + "." + base64.RawURLEncoding.EncodeToString(sig)
+	svc2.Config.AuthorizedUsers = map[string]struct{}{"bea": {}}
+	if _, err := svc2.UserFromBearer("Bearer " + tok2); err != ErrUnauthorized {
+		t.Fatalf("revoked allowlist: %v", err)
+	}
+
+	_ = strings.TrimSpace
 }

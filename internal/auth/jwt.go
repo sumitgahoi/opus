@@ -1,14 +1,12 @@
 package auth
 
 import (
-	"crypto"
-	"crypto/rsa"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"strings"
 	"time"
 )
@@ -47,9 +45,38 @@ func parseJWT(token string) (header jwtHeader, claims jwtClaims, signed, sig []b
 	return header, claims, signed, sig, nil
 }
 
-func verifyRS256(signed, sig []byte, key *rsa.PublicKey) error {
-	sum := sha256.Sum256(signed)
-	return rsa.VerifyPKCS1v15(key, crypto.SHA256, sum[:], sig)
+func signHS256(secret []byte, claims map[string]any) (string, error) {
+	hb, err := json.Marshal(map[string]string{"alg": "HS256", "typ": "JWT"})
+	if err != nil {
+		return "", err
+	}
+	cb, err := json.Marshal(claims)
+	if err != nil {
+		return "", err
+	}
+	header := base64.RawURLEncoding.EncodeToString(hb)
+	payload := base64.RawURLEncoding.EncodeToString(cb)
+	signed := header + "." + payload
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(signed))
+	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return signed + "." + sig, nil
+}
+
+func verifyHS256(secret []byte, token string) (jwtClaims, error) {
+	header, claims, signed, sig, err := parseJWT(token)
+	if err != nil {
+		return nil, err
+	}
+	if header.Alg != "HS256" {
+		return nil, errors.New("jwt: unexpected alg")
+	}
+	mac := hmac.New(sha256.New, secret)
+	mac.Write(signed)
+	if !hmac.Equal(sig, mac.Sum(nil)) {
+		return nil, errors.New("jwt: bad signature")
+	}
+	return claims, nil
 }
 
 func claimString(claims jwtClaims, key string) string {
@@ -62,21 +89,6 @@ func claimString(claims jwtClaims, key string) string {
 		return t
 	default:
 		return fmt.Sprint(t)
-	}
-}
-
-func claimBool(claims jwtClaims, key string) bool {
-	v, ok := claims[key]
-	if !ok || v == nil {
-		return false
-	}
-	switch t := v.(type) {
-	case bool:
-		return t
-	case string:
-		return t == "true" || t == "True"
-	default:
-		return false
 	}
 }
 
@@ -97,24 +109,4 @@ func claimTime(claims jwtClaims, key string) (time.Time, bool) {
 	default:
 		return time.Time{}, false
 	}
-}
-
-func jwkRSA(nB64, eB64 string) (*rsa.PublicKey, error) {
-	nb, err := base64.RawURLEncoding.DecodeString(nB64)
-	if err != nil {
-		return nil, err
-	}
-	eb, err := base64.RawURLEncoding.DecodeString(eB64)
-	if err != nil {
-		return nil, err
-	}
-	n := new(big.Int).SetBytes(nb)
-	var eInt int
-	for _, b := range eb {
-		eInt = eInt<<8 + int(b)
-	}
-	if eInt == 0 {
-		return nil, errors.New("jwk: empty exponent")
-	}
-	return &rsa.PublicKey{N: n, E: eInt}, nil
 }
