@@ -359,8 +359,8 @@ print_next_steps() {
   cat <<EOF
 Next steps:
   1. Edit $conf_path
-     Set music_root, authorized_users, and apple_client_ids and/or
-     google_client_id.
+     Set music_root, authorized_users, jwt_secret, and auth_mode
+     (use auth_mode=dev for POST /auth/dev/token during soft launch).
   2. systemctl enable --now $service
   3. systemctl status $service
 Uninstall with $uninstall_path
