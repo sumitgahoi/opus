@@ -48,14 +48,7 @@ func run() error {
 
 	var authSvc *auth.Service
 	if *configFlag != "" {
-		sessions := auth.NewSessions(store.DB())
-		if err := sessions.EnsureSchema(); err != nil {
-			return err
-		}
-		authSvc = auth.New(sessions, cfg.Auth)
-		if !authSvc.Enabled() {
-			return errors.New("sign-in is not configured")
-		}
+		authSvc = auth.New(cfg.Auth)
 	}
 
 	handler := web.New(root, store, authSvc)
