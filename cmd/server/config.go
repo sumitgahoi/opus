@@ -22,7 +22,7 @@ type fileConfig struct {
 }
 
 // resolveConfig returns the music folder and auth settings.
-// -config loads both. -root is for local inventory work without sign-in providers.
+// -config loads both. -root is for local inventory work without auth settings.
 func resolveConfig(configPath, rootFlag string) (fileConfig, error) {
 	switch {
 	case configPath != "" && rootFlag != "":
@@ -46,7 +46,7 @@ func resolveRoot(configPath, rootFlag string) (string, error) {
 }
 
 // loadConfig reads key=value settings. Blank lines and lines starting with # are ignored.
-// music_root is required. At least one of Google or Apple sign-in must be configured.
+// music_root, authorized_users, jwt_secret, and auth_mode are required.
 func loadConfig(path string) (fileConfig, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -59,7 +59,7 @@ func loadConfig(path string) (fileConfig, error) {
 func parseConfig(path string, r io.Reader) (fileConfig, error) {
 	var cfg fileConfig
 	var sawRoot bool
-	var googleID, appleIDs, authorizedUsers string
+	var authorizedUsers string
 	sc := bufio.NewScanner(r)
 	lineNo := 0
 	for sc.Scan() {
@@ -85,11 +85,19 @@ func parseConfig(path string, r io.Reader) (fileConfig, error) {
 			sawRoot = true
 			cfg.MusicRoot = value
 		case "google_client_id":
-			googleID = value
+			return fileConfig{}, fmt.Errorf("%s:%d: google_client_id is removed", path, lineNo)
 		case "apple_client_ids":
-			appleIDs = value
+			return fileConfig{}, fmt.Errorf("%s:%d: apple_client_ids is removed", path, lineNo)
 		case "authorized_users":
 			authorizedUsers = value
+		case "jwt_secret":
+			cfg.Auth.JWTSecret = value
+		case "auth_mode":
+			cfg.Auth.AuthMode = value
+		case "jwt_issuer":
+			cfg.Auth.JWTIssuer = value
+		case "jwt_audience":
+			cfg.Auth.JWTAudience = value
 		default:
 			return fileConfig{}, fmt.Errorf("%s:%d: unknown setting %q", path, lineNo, key)
 		}
@@ -100,28 +108,17 @@ func parseConfig(path string, r io.Reader) (fileConfig, error) {
 	if !sawRoot {
 		return fileConfig{}, fmt.Errorf("%s: music_root is required", path)
 	}
-	cfg.Auth.GoogleClientID = googleID
-	cfg.Auth.AppleClientIDs = splitIDs(appleIDs)
 	cfg.Auth.AuthorizedUsers = splitAuthorizedUsers(authorizedUsers)
 	if len(cfg.Auth.AuthorizedUsers) == 0 {
 		return fileConfig{}, fmt.Errorf("%s: authorized_users is required", path)
 	}
-	if googleID == "" && len(cfg.Auth.AppleClientIDs) == 0 {
-		return fileConfig{}, fmt.Errorf("%s: configure google_client_id or apple_client_ids", path)
+	if cfg.Auth.JWTSecret == "" {
+		return fileConfig{}, fmt.Errorf("%s: jwt_secret is required", path)
+	}
+	if cfg.Auth.AuthMode == "" {
+		return fileConfig{}, fmt.Errorf("%s: auth_mode is required", path)
 	}
 	return cfg, nil
-}
-
-func splitIDs(csv string) map[string]struct{} {
-	out := make(map[string]struct{})
-	for _, part := range strings.Split(csv, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		out[part] = struct{}{}
-	}
-	return out
 }
 
 // splitAuthorizedUsers keeps emails lowercased and other ids as written.
