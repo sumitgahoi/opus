@@ -113,22 +113,30 @@ exists.
 
 ### Authentication
 
-- Sign-in is Apple and/or Google identity tokens. The iPhone app uses
-Apple only. The web controller uses Google. Configure one or both
-providers in the server config.
-- `POST /auth/apple` and `POST /auth/google` accept `{"idToken"}`.
-Success is `{"userId","token","expiresAt"}`. A verified account that
-is not in `authorized_users` is `403`. A bad token is `401`.
+- Soft-launch auth is HS256 JWTs (finance-server shaped), not Apple or
+Google identity tokens. The API is assumed reachable only on LAN or
+WireGuard. `jwt_secret` must be strong and unique. Production OIDC is
+out of scope until that assumption changes.
+- Access tokens carry `sub`, `iss`, `aud`, `iat`, `exp`. `sub` is the
+Opus user id. Library routes verify the Bearer JWT locally; there is
+no opaque session table on the request path. A user id in an action
+body is not the binding. `X-User-Id` is not an identity.
+- `POST /auth/dev/token` accepts `{"userId"}` when `auth_mode=dev`.
+Success is `{"accessToken","expiresAt"}` (`expiresAt` is unix
+seconds). Default lifetime is 30 days. When `auth_mode` is not `dev`,
+that route is `404`. A user id not in `authorized_users` is `403`.
+Missing or empty `userId` is `400`. There is no `POST /auth/session`.
 - Library routes (`/snapshot.json`, `/actions`, `/songs/{id}`,
-`/artwork/{hash}`) require `Authorization: Bearer <token>`. The
-session user is the binding. A user id in an action body is not that
-binding. `X-User-Id` is not an identity.
-- `authorized_users` is one list of emails and/or provider subject
-ids. Emails are lowercased. Google: the authorized email is the user
-id. Apple: the authorized email when present, otherwise the Apple
-subject id.
-- Client ids and `authorized_users` are configuration. Tokens and
-secrets are not written to logs.
+`/artwork/{hash}`) require `Authorization: Bearer <accessToken>`.
+Missing, invalid, or expired JWT is `401`. `sub` must be in
+`authorized_users`.
+- Config: `music_root`, `authorized_users` (comma-separated opaque
+user ids the operator chooses), `jwt_secret`, `auth_mode`, and
+optional `jwt_issuer` / `jwt_audience` (defaults `opus` /
+`opus-clients`). Reject unknown or removed keys
+(`google_client_id`, `apple_client_ids`). Tokens and secrets are not
+written to logs. An existing unused `sessions` table is left in place;
+do not drop it without explicit authorization.
 
 ### Synchronization and recovery
 
@@ -176,9 +184,9 @@ It asks whether to leave the database and artwork cache, or to
 remove those too. --keep-data and --purge make that choice without
 asking. The conf file and the music folder stay.
 - The server reads /etc/opus/opus.conf. The installer ships the
-default conf. The operator sets music_root, authorized_users, and at
-least one of apple_client_ids or google_client_id before enabling the
-service. The database path and scan interval stay server defaults.
+default conf. The operator sets music_root, authorized_users,
+jwt_secret, and auth_mode before enabling the service. The database
+path and scan interval stay server defaults.
 The listen address defaults to 0.0.0.0:80. The systemd unit grants
 CAP_NET_BIND_SERVICE so the opus user can bind port 80. The database
 and the artwork cache live under /var/lib/opus.
@@ -243,8 +251,9 @@ writes, then catches up from the action log.
 
 - Accept play, finish, and skip with the definitions above. A retry
 of the same action id does not apply twice.
-- Sign-in is Apple and/or Google identity tokens with config
-authorized_users. Library routes require a bearer session.
+- Soft-launch JWT auth: mint via POST /auth/dev/token when
+auth_mode=dev; library routes require a Bearer access token whose
+sub is in authorized_users.
 - A GitHub release produces the server binary.
 - systemd runs the server on the Debian host.
 
