@@ -4,7 +4,7 @@ Written before production. The system is not deployed yet, so schema and
 protocol can still change in place. After launch, the action log and
 derived tables become hard to revise.
 
-Scope: Opus (`../opus`), Hush (`../hush`), `music-web`. The live schema is
+Scope: Opus (`../opus`), Cove (`../cove`), `music-web`. The live schema is
 `internal/inventory/store.go`. Product rules are REQUIREMENTS.md.
 `database.md` was deleted; it had drifted from the code.
 
@@ -26,7 +26,7 @@ blob that tries to be everything.
 
 | type | payload | fold | Spotify analogue |
 | --- | --- | --- | --- |
-| `song_upsert` | `{hash, available, metadata, artwork?}` | replace catalog fields | catalog update |
+| `song_upsert` | `{hash, available, metadata, artwork?, addedAtMs}` | replace catalog fields | catalog update |
 | `song_unavailable` | `{"available": false}` | set unavailable | delisted / missing |
 | `play` | `{"listenedMs": N}` `N > 30000` | +play_count, +listened_ms, last_played | stream (~30s) |
 | `finish` | `{}` | +finished_count | trackdone / natural end |

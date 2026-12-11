@@ -110,14 +110,79 @@ func (s *Store) configure() error {
 	if _, err := s.db.Exec(`INSERT INTO meta (key, value) VALUES ('schema_version', '1') ON CONFLICT (key) DO NOTHING`); err != nil {
 		return err
 	}
+	if err := s.migrate(); err != nil {
+		return err
+	}
+	return s.ensureLibraryID()
+}
+
+func (s *Store) migrate() error {
 	var version string
 	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&version); err != nil {
 		return err
 	}
-	if version != "1" {
+	switch version {
+	case "1":
+		if err := s.ensureAddedAtColumn(); err != nil {
+			return err
+		}
+		if err := s.backfillAddedAt(); err != nil {
+			return err
+		}
+		if _, err := s.db.Exec(`UPDATE meta SET value = '2' WHERE key = 'schema_version'`); err != nil {
+			return err
+		}
+		return nil
+	case "2":
+		return nil
+	default:
 		return fmt.Errorf("unsupported inventory schema %s", version)
 	}
-	return s.ensureLibraryID()
+}
+
+func (s *Store) ensureAddedAtColumn() error {
+	rows, err := s.db.Query(`PRAGMA table_info(assets)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == "added_at_ms" {
+			return rows.Err()
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`ALTER TABLE assets ADD COLUMN added_at_ms INTEGER NOT NULL DEFAULT 0`)
+	return err
+}
+
+// backfillAddedAt sets missing stamps from the earliest catalog action for
+// that song, then the server clock for any song that still has none.
+func (s *Store) backfillAddedAt() error {
+	_, err := s.db.Exec(`
+		UPDATE assets
+		SET added_at_ms = (
+			SELECT MIN(received_at_ms) FROM actions
+			WHERE actions.song_id = assets.id
+		)
+		WHERE added_at_ms = 0
+			AND EXISTS (
+				SELECT 1 FROM actions WHERE actions.song_id = assets.id
+			)`)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE assets SET added_at_ms = ? WHERE added_at_ms = 0`, s.nowMS())
+	return err
 }
 
 func (s *Store) ensureLibraryID() error {
@@ -141,7 +206,6 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-// DB is the open SQLite handle. Auth sessions use the same file.
 func (s *Store) DB() *sql.DB {
 	return s.db
 }
@@ -184,13 +248,14 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 
 CREATE TABLE IF NOT EXISTS assets (
-	id           TEXT PRIMARY KEY,
-	content_id   TEXT NOT NULL UNIQUE,
-	size         INTEGER NOT NULL,
-	metadata     TEXT NOT NULL DEFAULT '{}',
+	id            TEXT PRIMARY KEY,
+	content_id    TEXT NOT NULL UNIQUE,
+	size          INTEGER NOT NULL,
+	metadata      TEXT NOT NULL DEFAULT '{}',
 	artwork_hash  TEXT,
 	artwork_mime  TEXT,
-	store_checked INTEGER NOT NULL DEFAULT 0
+	store_checked INTEGER NOT NULL DEFAULT 0,
+	added_at_ms   INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS locations (
@@ -260,6 +325,7 @@ type assetRec struct {
 	artworkHash  string
 	artworkMIME  string
 	storeChecked bool
+	addedAtMs    int64
 }
 
 type assetPlan struct {
@@ -282,6 +348,7 @@ func (s *Store) Apply(root string, files []Observation) error {
 	}
 	defer tx.Rollback()
 
+	received := s.nowMS()
 	before, err := loadDeviceViews(tx)
 	if err != nil {
 		return err
@@ -319,11 +386,11 @@ func (s *Store) Apply(root string, files []Observation) error {
 			}
 			meta := file.meta()
 			hashVal, mimeVal, checkedVal := artworkValues(file)
-			_, err = tx.Exec(`INSERT INTO assets (id, content_id, size, metadata, artwork_hash, artwork_mime, store_checked) VALUES (?, ?, ?, ?, ?, ?, ?)`, id, file.ContentID, file.Size, meta, hashVal, mimeVal, checkedVal)
+			_, err = tx.Exec(`INSERT INTO assets (id, content_id, size, metadata, artwork_hash, artwork_mime, store_checked, added_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, id, file.ContentID, file.Size, meta, hashVal, mimeVal, checkedVal, received)
 			if err != nil {
 				return err
 			}
-			asset = assetRec{id: id, contentID: file.ContentID, size: file.Size, metadata: meta}
+			asset = assetRec{id: id, contentID: file.ContentID, size: file.Size, metadata: meta, addedAtMs: received}
 			applyArtwork(&asset, file)
 			byContent[file.ContentID] = asset
 		} else if asset.size != file.Size {
@@ -367,7 +434,7 @@ func (s *Store) Apply(root string, files []Observation) error {
 	if err != nil {
 		return err
 	}
-	if err := logDeviceChanges(tx, before, after, s.nowMS()); err != nil {
+	if err := logDeviceChanges(tx, before, after, received); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -544,7 +611,7 @@ func bindRoot(tx *sql.Tx, root string) error {
 }
 
 func loadAssets(tx *sql.Tx) (map[string]assetRec, error) {
-	rows, err := tx.Query(`SELECT id, content_id, size, metadata, artwork_hash, artwork_mime, store_checked FROM assets`)
+	rows, err := tx.Query(`SELECT id, content_id, size, metadata, artwork_hash, artwork_mime, store_checked, added_at_ms FROM assets`)
 	if err != nil {
 		return nil, err
 	}
@@ -554,7 +621,7 @@ func loadAssets(tx *sql.Tx) (map[string]assetRec, error) {
 		var rec assetRec
 		var artworkHash, artworkMIME sql.NullString
 		var storeChecked int
-		if err := rows.Scan(&rec.id, &rec.contentID, &rec.size, &rec.metadata, &artworkHash, &artworkMIME, &storeChecked); err != nil {
+		if err := rows.Scan(&rec.id, &rec.contentID, &rec.size, &rec.metadata, &artworkHash, &artworkMIME, &storeChecked, &rec.addedAtMs); err != nil {
 			return nil, err
 		}
 		rec.metadata = normalizeMetadata(rec.metadata)

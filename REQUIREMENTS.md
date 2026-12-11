@@ -47,6 +47,10 @@ and the previous bytes are no longer in the library.
 - Read music files without modifying their contents or tags.
 - A scan keeps MP3, AAC, Apple Lossless, FLAC, WAV, AIFF, and Dolby
 Digital. Other files are left out.
+- Each song has added_at_ms: when the server first created that
+song_id. It is set once and does not change on rescans, moves, hash
+updates, metadata edits, or availability changes. Bootstrap and
+song_upsert carry it as addedAtMs.
 
 MVP limitations, deferred to a later milestone:
 
@@ -101,8 +105,9 @@ removes it, and a later like adds it at the top again. Bootstrap sends
 that list as liked, in that order, separate from per-song analytics.
 - Acknowledge events only after durable server persistence.
 - Freeze these action types and payloads for launch. Catalog:
-song_upsert `{hash, available, metadata, artwork?}`, song_unavailable
-`{"available": false}`. Listening: play `{"listenedMs": N}` with
+song_upsert `{hash, available, metadata, artwork?, addedAtMs}`,
+song_unavailable `{"available": false}`. Listening: play
+`{"listenedMs": N}` with
 N > 30000, finish `{}`, skip `{}`. Membership: like `{}`, unlike `{}`.
 Do not overload them. Playlists get new types after their conflict
 rules are written. Analytics is per-user counters only

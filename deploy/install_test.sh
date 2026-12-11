@@ -122,6 +122,7 @@ if grep -qE '^(enable|start|restart) ' "$prefix/systemctl.log"; then
   fail "new install must not enable or start the service"
 fi
 grep -q 'daemon-reload' "$prefix/systemctl.log" || fail "unit was not reloaded"
+grep -q 'jwt_secret.*auth_mode' "$tmp/install.out" || fail "install did not explain JWT configuration"
 grep -q 'Next steps:' "$tmp/install.out" || fail "install did not print follow-up steps"
 grep -q "systemctl enable --now opus" "$tmp/install.out" || fail "install did not tell the operator to enable the service"
 grep -q 'Installing Opus for linux/amd64.' "$tmp/install.out" || fail "install did not report the architecture"

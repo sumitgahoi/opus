@@ -2,7 +2,6 @@ package web
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -14,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"opus/internal/auth"
 	"opus/internal/inventory"
@@ -145,37 +145,25 @@ func openStore(t *testing.T) *inventory.Store {
 
 func serve(t *testing.T, root string, store *inventory.Store) (*httptest.Server, *Handler) {
 	t.Helper()
-	sessions := auth.NewSessions(store.DB())
-	svc := auth.New(sessions, auth.Config{
-		GoogleClientID: "test-google-client",
-		AppleClientIDs: map[string]struct{}{"app.hush.ios": {}},
-		AuthorizedUsers: map[string]struct{}{
-			"ada@example.com": {},
-			"ada.sub":         {},
-		},
-	})
+	svc := testAuth(t)
 	handler := New(root, store, svc)
 	ts := httptest.NewServer(handler.Routes())
 	t.Cleanup(ts.Close)
 	return ts, handler
 }
 
-func testAuth(t *testing.T, store *inventory.Store) *auth.Service {
+func testAuth(t *testing.T) *auth.Service {
 	t.Helper()
-	sessions := auth.NewSessions(store.DB())
-	return auth.New(sessions, auth.Config{
-		GoogleClientID: "test-google-client",
-		AppleClientIDs: map[string]struct{}{"app.hush.ios": {}},
-		AuthorizedUsers: map[string]struct{}{
-			"ada@example.com": {},
-			"ada.sub":         {},
-		},
+	return auth.New(auth.Config{
+		JWTSecret:       "test-secret-at-least-32-bytes-long!!",
+		AuthMode:        "dev",
+		AuthorizedUsers: map[string]struct{}{"ada": {}, "bea": {}},
 	})
 }
 
 func bearer(t *testing.T, h *Handler, user string) string {
 	t.Helper()
-	token, _, err := h.Auth.Sessions.Create(user)
+	token, _, err := h.Auth.MintDevToken(user)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +215,7 @@ func TestSnapshotWhileScanRuns(t *testing.T) {
 	if err := inventory.Scan(root, store); err != nil {
 		t.Fatal(err)
 	}
-	handler := New(root, store, testAuth(t, store))
+	handler := New(root, store, testAuth(t))
 	started := make(chan struct{})
 	release := make(chan struct{})
 	handler.scan = func(string, *inventory.Store) error {
@@ -529,7 +517,7 @@ func same(got, want []string) bool {
 	return true
 }
 
-func TestActionLogUsesTheHeaderUser(t *testing.T) {
+func TestActionLogUsesJWTSubject(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "song.mp3"), []byte("song"), 0o644); err != nil {
 		t.Fatal(err)
@@ -601,83 +589,145 @@ func TestActionLogUsesTheHeaderUser(t *testing.T) {
 	}
 }
 
-func TestAuthGoogleAndApple(t *testing.T) {
+func TestAuthDevToken(t *testing.T) {
 	store := openStore(t)
-	ts, handler := serve(t, t.TempDir(), store)
-
-	handler.Auth.SetGoogleVerifier(func(ctx context.Context, idToken string) (string, error) {
-		if idToken != "good-google" {
-			return "", auth.ErrInvalidToken
+	svc := testAuth(t)
+	now := time.Unix(1767323045, 0)
+	svc.Now = func() time.Time { return now }
+	handler := New(t.TempDir(), store, svc).Routes()
+	for _, tc := range []struct {
+		body   string
+		status int
+	}{
+		{`{}`, 400}, {`{"userId":""}`, 400}, {`{"userId":"   "}`, 400}, {`null`, 400}, {`{"userId":1}`, 400}, {`{`, 400},
+		{`{"userId":"ada"} {}`, 400},
+		{`{"userId":"eve"}`, 403}, {`{"userId":"ada"}`, 200},
+	} {
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, httptest.NewRequest("POST", "/auth/dev/token", strings.NewReader(tc.body)))
+		if res.Code != tc.status {
+			t.Fatalf("mint status=%d want=%d", res.Code, tc.status)
 		}
-		return "ada@example.com", nil
-	})
-	handler.Auth.SetAppleVerifier(func(ctx context.Context, idToken string) (string, error) {
-		if idToken == "blocked" {
-			return "", auth.ErrNotAllowlisted
+		if tc.status != 200 {
+			continue
 		}
-		if idToken != "good-apple" {
-			return "", auth.ErrInvalidToken
+		var doc struct {
+			AccessToken string `json:"accessToken"`
+			ExpiresAt   int64  `json:"expiresAt"`
 		}
-		return "ada@example.com", nil
-	})
-
-	bad := postAuth(t, ts.URL+"/auth/google", `{"idToken":"nope"}`)
-	bad.Body.Close()
-	if bad.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("bad google status %s", bad.Status)
-	}
-	blocked := postAuth(t, ts.URL+"/auth/apple", `{"idToken":"blocked"}`)
-	blocked.Body.Close()
-	if blocked.StatusCode != http.StatusForbidden {
-		t.Fatalf("blocked apple status %s", blocked.Status)
-	}
-
-	ok := postAuth(t, ts.URL+"/auth/google", `{"idToken":"good-google"}`)
-	defer ok.Body.Close()
-	if ok.StatusCode != http.StatusOK {
-		t.Fatalf("google status %s", ok.Status)
-	}
-	var session authSessionDocument
-	if err := json.NewDecoder(ok.Body).Decode(&session); err != nil {
-		t.Fatal(err)
-	}
-	if session.UserID != "ada@example.com" || session.Token == "" {
-		t.Fatalf("session = %+v", session)
-	}
-	snap := getAuthed(t, ts.URL+"/snapshot.json", session.Token)
-	snap.Body.Close()
-	if snap.StatusCode != http.StatusOK {
-		t.Fatalf("snapshot status %s", snap.Status)
-	}
-	stray, err := http.NewRequest(http.MethodGet, ts.URL+"/snapshot.json", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stray.Header.Set("Authorization", "Bearer "+session.Token)
-	stray.Header.Set("X-User-Id", "other")
-	ignoredHeader, err := http.DefaultClient.Do(stray)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ignoredHeader.Body.Close()
-	if ignoredHeader.StatusCode != http.StatusOK {
-		t.Fatalf("stray user header status %s", ignoredHeader.Status)
-	}
-
-	apple := postAuth(t, ts.URL+"/auth/apple", `{"idToken":"good-apple"}`)
-	apple.Body.Close()
-	if apple.StatusCode != http.StatusOK {
-		t.Fatalf("apple status %s", apple.Status)
+		if err := json.Unmarshal(res.Body.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc.AccessToken == "" || doc.ExpiresAt != 1769915045 {
+			t.Fatal("incorrect token response")
+		}
+		req := httptest.NewRequest("GET", "/snapshot.json", nil)
+		req.Header.Set("Authorization", "Bearer "+doc.AccessToken)
+		req.Header.Set("X-User-Id", "bea")
+		snap := httptest.NewRecorder()
+		handler.ServeHTTP(snap, req)
+		if snap.Code != 200 {
+			t.Fatalf("snapshot status=%d", snap.Code)
+		}
 	}
 }
 
-func postAuth(t *testing.T, url, body string) *http.Response {
-	t.Helper()
-	res, err := http.Post(url, "application/json", strings.NewReader(body))
+func TestAuthDevTokenDisabled(t *testing.T) {
+	for _, mode := range []string{"production", "", "dev"} {
+		svc := testAuth(t)
+		svc.Config.AuthMode = mode
+		if mode == "dev" {
+			svc = nil
+		}
+		handler := New(t.TempDir(), openStore(t), svc).Routes()
+		for _, body := range []string{`{"userId":"ada"}`, `{}`, `not json`} {
+			res := httptest.NewRecorder()
+			handler.ServeHTTP(res, httptest.NewRequest("POST", "/auth/dev/token", strings.NewReader(body)))
+			if res.Code != 404 {
+				t.Fatalf("disabled mint status=%d", res.Code)
+			}
+		}
+	}
+}
+
+func TestRemovedAuthRoutes(t *testing.T) {
+	handler := New(t.TempDir(), openStore(t), testAuth(t)).Routes()
+	for _, path := range []string{"/auth/google", "/auth/apple", "/auth/session"} {
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, httptest.NewRequest("POST", path, strings.NewReader(`{}`)))
+		if res.Code != 404 {
+			t.Fatalf("%s status=%d", path, res.Code)
+		}
+	}
+}
+
+func TestLibraryRoutesRequireJWT(t *testing.T) {
+	svc := testAuth(t)
+	svc.Now = func() time.Time { return time.Unix(1000, 0) }
+	token, _, err := svc.MintDevToken("ada")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return res
+	blocked, _, err := svc.MintDevToken("bea")
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(svc.Config.AuthorizedUsers, "bea")
+	handler := New(t.TempDir(), openStore(t), svc).Routes()
+	for _, endpoint := range []struct{ method, path string }{
+		{"GET", "/snapshot.json"}, {"GET", "/actions?since=0"}, {"POST", "/actions"}, {"GET", "/songs/absent"}, {"GET", "/artwork/absent"},
+	} {
+		for _, header := range []string{"", "Bearer opaque-session-token", "Bearer " + token + "x", "Bearer " + blocked} {
+			req := httptest.NewRequest(endpoint.method, endpoint.path, nil)
+			req.Header.Set("Authorization", header)
+			req.Header.Set("X-User-Id", "ada")
+			res := httptest.NewRecorder()
+			handler.ServeHTTP(res, req)
+			if res.Code != 401 {
+				t.Fatalf("%s %s status=%d", endpoint.method, endpoint.path, res.Code)
+			}
+		}
+		svc.Now = func() time.Time { return time.Unix(2593000, 0) }
+		req := httptest.NewRequest(endpoint.method, endpoint.path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		if res.Code != 401 {
+			t.Fatalf("expired %s status=%d", endpoint.path, res.Code)
+		}
+		svc.Now = func() time.Time { return time.Unix(1000, 0) }
+	}
+}
+
+func TestJWTDoesNotUseLegacySessions(t *testing.T) {
+	store := openStore(t)
+	if _, err := store.DB().Exec(`INSERT INTO sessions (token,user_id,expires_at_ms) VALUES ('old-session','ada',4102444800000)`); err != nil {
+		t.Fatal(err)
+	}
+	h := New(t.TempDir(), store, testAuth(t))
+	handler := h.Routes()
+	req := httptest.NewRequest("GET", "/snapshot.json", nil)
+	req.Header.Set("Authorization", "Bearer old-session")
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+	if res.Code != 401 {
+		t.Fatalf("legacy session status=%d", res.Code)
+	}
+	var count int
+	if err := store.DB().QueryRow(`SELECT COUNT(*) FROM sessions WHERE token='old-session'`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("legacy data changed: %v", err)
+	}
+	// Only the throwaway test database loses this table, to prove JWT requests do not depend on it.
+	if _, err := store.DB().Exec(`DROP TABLE sessions`); err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest("GET", "/snapshot.json", nil)
+	req.Header.Set("Authorization", "Bearer "+bearer(t, h, "ada"))
+	res = httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+	if res.Code != 200 {
+		t.Fatalf("JWT without sessions status=%d", res.Code)
+	}
 }
 
 func getAuthed(t *testing.T, url, token string) *http.Response {
@@ -717,6 +767,7 @@ func postJSON(t *testing.T, url, device, token string, body []byte) *http.Respon
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("X-Device-Id", device)
+	req.Header.Set("X-User-Id", "bea")
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)

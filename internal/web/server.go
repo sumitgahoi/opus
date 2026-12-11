@@ -61,8 +61,7 @@ func (h *Handler) Start(interval time.Duration) {
 func (h *Handler) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", h.health)
-	mux.HandleFunc("POST /auth/google", h.authGoogle)
-	mux.HandleFunc("POST /auth/apple", h.authApple)
+	mux.HandleFunc("POST /auth/dev/token", h.authDevToken)
 	mux.HandleFunc("GET /inventory.json", h.inventory)
 	mux.HandleFunc("GET /snapshot.json", h.snapshot)
 	mux.HandleFunc("GET /songs/{id}", h.song)
@@ -91,48 +90,40 @@ func (h *Handler) inventory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, doc)
 }
 
-func (h *Handler) authGoogle(w http.ResponseWriter, r *http.Request) {
-	h.signIn(w, r, func(idToken string) (string, string, time.Time, error) {
-		return h.Auth.SignInGoogle(r.Context(), idToken)
-	})
-}
-
-func (h *Handler) authApple(w http.ResponseWriter, r *http.Request) {
-	h.signIn(w, r, func(idToken string) (string, string, time.Time, error) {
-		return h.Auth.SignInApple(r.Context(), idToken)
-	})
-}
-
-func (h *Handler) signIn(w http.ResponseWriter, r *http.Request, fn func(idToken string) (string, string, time.Time, error)) {
-	if h.Auth == nil {
-		writeError(w, http.StatusServiceUnavailable, "sign-in is not configured")
+func (h *Handler) authDevToken(w http.ResponseWriter, r *http.Request) {
+	if h.Auth == nil || h.Auth.Config.AuthMode != "dev" {
+		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
 	var body struct {
-		IDToken string `json:"idToken"`
+		UserID string `json:"userId"`
 	}
-	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
-	if err := dec.Decode(&body); err != nil || strings.TrimSpace(body.IDToken) == "" {
-		writeError(w, http.StatusBadRequest, "invalid token")
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err := dec.Decode(&body); err != nil || strings.TrimSpace(body.UserID) == "" {
+		writeError(w, http.StatusBadRequest, "invalid user id")
 		return
 	}
-	userID, token, expiresAt, err := fn(strings.TrimSpace(body.IDToken))
+	if err := dec.Decode(new(any)); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+	token, expiresAt, err := h.Auth.MintDevToken(body.UserID)
 	switch {
-	case errors.Is(err, auth.ErrProviderDisabled):
-		writeError(w, http.StatusServiceUnavailable, "provider not configured")
+	case errors.Is(err, auth.ErrDevMintDisabled):
+		writeError(w, http.StatusNotFound, "not found")
 	case errors.Is(err, auth.ErrNotAllowlisted):
 		writeError(w, http.StatusForbidden, "account not allowed")
 	case errors.Is(err, auth.ErrInvalidToken):
-		writeError(w, http.StatusUnauthorized, "unauthorized")
+		writeError(w, http.StatusBadRequest, "invalid user id")
 	case err != nil:
-		log.Printf("auth: %v", err)
-		writeError(w, http.StatusInternalServerError, "sign-in failed")
+		log.Print("auth: token mint failed")
+		writeError(w, http.StatusInternalServerError, "token could not be issued")
 	default:
-		writeJSON(w, http.StatusOK, authSessionDocument{
-			UserID:    userID,
-			Token:     token,
-			ExpiresAt: expiresAt.UTC().Format(time.RFC3339),
-		})
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, struct {
+			AccessToken string `json:"accessToken"`
+			ExpiresAt   int64  `json:"expiresAt"`
+		}{token, expiresAt.Unix()})
 	}
 }
 
@@ -231,7 +222,7 @@ func (h *Handler) snapshot(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, cat)
 }
 
-// requireUser resolves the session user from Authorization: Bearer.
+// requireUser verifies the JWT subject from Authorization: Bearer.
 func (h *Handler) requireUser(w http.ResponseWriter, r *http.Request) (string, bool) {
 	if h.Auth == nil {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
@@ -483,10 +474,4 @@ type errorDocument struct {
 
 type healthDocument struct {
 	OK bool `json:"ok"`
-}
-
-type authSessionDocument struct {
-	UserID    string `json:"userId"`
-	Token     string `json:"token"`
-	ExpiresAt string `json:"expiresAt"`
 }

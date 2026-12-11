@@ -1,7 +1,7 @@
 # Opus
 
 Personal music library server. The durable catalog, song bytes, artwork, and
-append-only action log. Clients (Hush on iPhone, music-daemon on a speaker host)
+append-only action log. Clients (Cove on iPhone, music-daemon on a speaker host)
 sync against it; Opus does not play audio or search.
 
 ## Install
@@ -51,5 +51,5 @@ The binary and the shipped unit listen on `0.0.0.0:80`. The unit grants
 Stay on plain HTTP while Opus is only on the trusted LAN. Add HTTPS (443)
 when you have a real hostname and certificates—typically a reverse proxy
 (Caddy or nginx) in front, not TLS inside the Go process. Use HTTPS before
-exposing Opus beyond the home network. Hush accepts both `http://` and
+exposing Opus beyond the home network. Cove accepts both `http://` and
 `https://` server URLs.

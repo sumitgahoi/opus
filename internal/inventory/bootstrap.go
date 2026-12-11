@@ -28,6 +28,7 @@ type CatalogSong struct {
 	Metadata  json.RawMessage `json:"metadata"`
 	Analytics json.RawMessage `json:"analytics"`
 	Artwork   string          `json:"artwork,omitempty"`
+	AddedAtMs int64           `json:"addedAtMs"`
 }
 
 type userAnalytics struct {
@@ -80,7 +81,7 @@ func (s *Store) Bootstrap(userID string) (Catalog, error) {
 
 func loadCatalogSongs(tx *sql.Tx) ([]CatalogSong, error) {
 	rows, err := tx.Query(`
-		SELECT a.id, a.content_id, a.metadata, a.artwork_hash,
+		SELECT a.id, a.content_id, a.metadata, a.artwork_hash, a.added_at_ms,
 			EXISTS(SELECT 1 FROM locations l WHERE l.asset_id = a.id AND l.present = 1)
 		FROM assets a
 		ORDER BY a.id`)
@@ -94,7 +95,7 @@ func loadCatalogSongs(tx *sql.Tx) ([]CatalogSong, error) {
 		var metadata string
 		var artwork sql.NullString
 		var available int
-		if err := rows.Scan(&song.ID, &song.Hash, &metadata, &artwork, &available); err != nil {
+		if err := rows.Scan(&song.ID, &song.Hash, &metadata, &artwork, &song.AddedAtMs, &available); err != nil {
 			return nil, err
 		}
 		song.Available = available == 1

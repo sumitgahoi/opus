@@ -47,6 +47,7 @@ type deviceView struct {
 	metadata  string
 	artwork   string
 	available bool
+	addedAtMs int64
 }
 
 func (s *Store) nowMS() int64 {
@@ -285,7 +286,7 @@ func validateActionID(id string) error {
 
 func loadDeviceViews(tx *sql.Tx) (map[string]deviceView, error) {
 	rows, err := tx.Query(`
-		SELECT a.id, a.content_id, a.metadata, a.artwork_hash, l.path, l.present
+		SELECT a.id, a.content_id, a.metadata, a.artwork_hash, a.added_at_ms, l.path, l.present
 		FROM assets a
 		LEFT JOIN locations l ON l.asset_id = a.id`)
 	if err != nil {
@@ -300,15 +301,17 @@ func loadDeviceViews(tx *sql.Tx) (map[string]deviceView, error) {
 	for rows.Next() {
 		var id, hash, metadata string
 		var artwork, filePath sql.NullString
+		var addedAtMs int64
 		var present sql.NullInt64
-		if err := rows.Scan(&id, &hash, &metadata, &artwork, &filePath, &present); err != nil {
+		if err := rows.Scan(&id, &hash, &metadata, &artwork, &addedAtMs, &filePath, &present); err != nil {
 			return nil, err
 		}
 		row := byID[id]
 		if row == nil {
 			row = &acc{view: deviceView{
-				hash:     hash,
-				metadata: normalizeMetadata(metadata),
+				hash:      hash,
+				metadata:  normalizeMetadata(metadata),
+				addedAtMs: addedAtMs,
 			}}
 			if artwork.Valid {
 				row.view.artwork = artwork.String
@@ -391,6 +394,7 @@ func appendSongView(tx *sql.Tx, songID string, view deviceView, received int64) 
 		Available: view.available,
 		Metadata:  json.RawMessage(view.metadata),
 		Artwork:   view.artwork,
+		AddedAtMs: view.addedAtMs,
 	})
 	if err != nil {
 		return err
@@ -403,6 +407,7 @@ type songUpsertBody struct {
 	Available bool            `json:"available"`
 	Metadata  json.RawMessage `json:"metadata"`
 	Artwork   string          `json:"artwork,omitempty"`
+	AddedAtMs int64           `json:"addedAtMs"`
 }
 
 func appendAction(tx *sql.Tx, songID, typ string, received int64, payload []byte) error {
