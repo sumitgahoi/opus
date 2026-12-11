@@ -136,7 +136,7 @@ Missing or empty `userId` is `400`. There is no `POST /auth/session`.
 Missing, invalid, or expired JWT is `401`. `sub` must be in
 `authorized_users`.
 - Config: `music_root`, `authorized_users` (comma-separated opaque
-user ids the operator chooses), `jwt_secret`, `auth_mode`, and
+user ids the operator chooses), `jwt_secret`, `auth_mode` (`dev` or `off`; reject other values), and
 optional `jwt_issuer` / `jwt_audience` (defaults `opus` /
 `opus-clients`). Reject unknown or removed keys
 (`google_client_id`, `apple_client_ids`). Tokens and secrets are not

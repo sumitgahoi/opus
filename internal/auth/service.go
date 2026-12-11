@@ -26,8 +26,8 @@ func (c Config) Validate() error {
 	if len(c.JWTSecret) < 32 {
 		return errors.New("jwt_secret must contain at least 32 bytes")
 	}
-	if strings.TrimSpace(c.AuthMode) == "" {
-		return errors.New("auth_mode is required")
+	if c.AuthMode != "dev" && c.AuthMode != "off" {
+		return errors.New("auth_mode must be dev or off")
 	}
 	if len(c.AuthorizedUsers) == 0 {
 		return errors.New("authorized_users is required")

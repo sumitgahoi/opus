@@ -61,13 +61,7 @@ func TestLoadConfigOptionalIssuerAudience(t *testing.T) {
 	if cfg.Auth.JWTIssuer != "custom-iss" || cfg.Auth.JWTAudience != "custom-aud" {
 		t.Fatal("custom issuer/audience not loaded")
 	}
-	cfg, err = parseConfig("opus.conf", strings.NewReader(strings.Replace(validConfig, "auth_mode=dev", "auth_mode=production", 1)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := auth.New(cfg.Auth).MintDevToken("bea"); err != auth.ErrDevMintDisabled {
-		t.Fatalf("non-dev mint: %v", err)
-	}
+
 }
 
 func TestLoadConfigRejects(t *testing.T) {
@@ -111,5 +105,30 @@ func TestShippedConfigSupportsJWT(t *testing.T) {
 	}
 	if _, _, err := auth.New(cfg.Auth).MintDevToken("ada"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLoadConfigAuthModes(t *testing.T) {
+	for _, mode := range []string{"dev", "off", "production", "deev", "DEV", ""} {
+		t.Run(mode, func(t *testing.T) {
+			body := strings.Replace(validConfig, "auth_mode=dev", "auth_mode="+mode, 1)
+			cfg, err := parseConfig("opus.conf", strings.NewReader(body))
+			if mode != "dev" && mode != "off" {
+				if err == nil {
+					t.Fatal("accepted unsupported auth_mode")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, err = auth.New(cfg.Auth).MintDevToken("bea")
+			if mode == "off" && err != auth.ErrDevMintDisabled {
+				t.Fatalf("off mode mint: %v", err)
+			}
+			if mode == "dev" && err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

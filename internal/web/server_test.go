@@ -633,7 +633,7 @@ func TestAuthDevToken(t *testing.T) {
 }
 
 func TestAuthDevTokenDisabled(t *testing.T) {
-	for _, mode := range []string{"production", "", "dev"} {
+	for _, mode := range []string{"off", "", "dev"} {
 		svc := testAuth(t)
 		svc.Config.AuthMode = mode
 		if mode == "dev" {

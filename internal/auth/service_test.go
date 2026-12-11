@@ -70,7 +70,7 @@ func TestMintDevTokenRejects(t *testing.T) {
 	if _, _, err := svc.MintDevToken("eve"); err != ErrNotAllowlisted {
 		t.Fatalf("allowlist: %v", err)
 	}
-	svc.Config.AuthMode = "production"
+	svc.Config.AuthMode = "off"
 	if _, _, err := svc.MintDevToken("ada"); err != ErrDevMintDisabled {
 		t.Fatalf("disabled: %v", err)
 	}
@@ -162,7 +162,7 @@ func TestCustomIssuerAudienceAndDisabledMintVerification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc.Config.AuthMode = "production"
+	svc.Config.AuthMode = "off"
 	if _, err := svc.UserFromBearer("Bearer " + token); err != nil {
 		t.Fatal(err)
 	}
