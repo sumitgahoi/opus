@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"opus/internal/testdb"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,7 +15,7 @@ import (
 
 func newStore(t *testing.T) *Store {
 	t.Helper()
-	s, err := Open(filepath.Join(t.TempDir(), "inventory.db"))
+	s, err := Open(testdb.URL(t), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,7 +390,7 @@ func TestFailedScanLeavesInventoryUnchanged(t *testing.T) {
 	open := func(name string) (io.ReadCloser, error) {
 		return nil, errors.New("injected read failure")
 	}
-	err := scan(root, s, s.skipDB, open, nil)
+	err := scan(root, s, s.skipCache, open, nil)
 	if err == nil {
 		t.Fatal("expected scan to fail")
 	}
@@ -410,14 +411,14 @@ func TestUnchangedFileIsNotReread(t *testing.T) {
 		opens++
 		return os.Open(name)
 	}
-	if err := scan(root, s, s.skipDB, open, nil); err != nil {
+	if err := scan(root, s, s.skipCache, open, nil); err != nil {
 		t.Fatal(err)
 	}
 	if opens != 1 {
 		t.Fatalf("opens = %d, want 1", opens)
 	}
 	opens = 0
-	if err := scan(root, s, s.skipDB, open, nil); err != nil {
+	if err := scan(root, s, s.skipCache, open, nil); err != nil {
 		t.Fatal(err)
 	}
 	if opens != 0 {
@@ -445,7 +446,7 @@ func TestTaggedFileIsNotRereadBeforeMtimeIsStored(t *testing.T) {
 		opens++
 		return os.Open(name)
 	}
-	if err := scan(root, s, s.skipDB, open, nil); err != nil {
+	if err := scan(root, s, s.skipCache, open, nil); err != nil {
 		t.Fatal(err)
 	}
 	if opens != 0 {
@@ -537,9 +538,9 @@ func TestNamedPipeIsSkipped(t *testing.T) {
 	}
 }
 
-func TestDatabaseInsideLibraryIsNotAnAsset(t *testing.T) {
+func TestRepeatedScanWithRemoteDatabase(t *testing.T) {
 	root := t.TempDir()
-	s, err := Open(filepath.Join(root, "inventory.db"))
+	s, err := Open(testdb.URL(t), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

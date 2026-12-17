@@ -1,6 +1,7 @@
 package inventory
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -40,13 +41,13 @@ type userAnalytics struct {
 }
 
 // Bootstrap reads the catalog and one user's analytics in a single
-// transaction. The first read fixes the SQLite snapshot, and seq is the
+// transaction. The first read fixes the PostgreSQL snapshot, and seq is the
 // greatest action visible in that snapshot.
 func (s *Store) Bootstrap(userID string) (Catalog, error) {
 	if err := validateUserID(userID); err != nil {
 		return Catalog{}, err
 	}
-	tx, err := s.db.Begin()
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return Catalog{}, err
 	}
@@ -94,11 +95,11 @@ func loadCatalogSongs(tx *sql.Tx) ([]CatalogSong, error) {
 		var song CatalogSong
 		var metadata string
 		var artwork sql.NullString
-		var available int
+		var available bool
 		if err := rows.Scan(&song.ID, &song.Hash, &metadata, &artwork, &song.AddedAtMs, &available); err != nil {
 			return nil, err
 		}
-		song.Available = available == 1
+		song.Available = available
 		song.Metadata = json.RawMessage(normalizeMetadata(metadata))
 		song.Analytics = json.RawMessage(`{}`)
 		if artwork.Valid {
@@ -113,7 +114,7 @@ func attachAnalytics(tx *sql.Tx, userID string, songs []CatalogSong) error {
 	rows, err := tx.Query(`
 		SELECT song_id, play_count, finished_count, skip_count, listened_ms, last_played_at_ms
 		FROM analytics
-		WHERE user_id = ?`, userID)
+		WHERE user_id = $1`, userID)
 	if err != nil {
 		return err
 	}
@@ -148,7 +149,7 @@ func attachAnalytics(tx *sql.Tx, userID string, songs []CatalogSong) error {
 }
 
 func loadLiked(tx *sql.Tx, userID string) ([]string, error) {
-	rows, err := tx.Query(`SELECT song_id FROM liked WHERE user_id = ? ORDER BY id DESC`, userID)
+	rows, err := tx.Query(`SELECT song_id FROM liked WHERE user_id = $1 ORDER BY id DESC`, userID)
 	if err != nil {
 		return nil, err
 	}

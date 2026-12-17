@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Build Opus, a personal music library server in Go with SQLite.
+Build Opus, a personal music library server in Go with PostgreSQL.
 Reliability, simplicity, and maintainability matter more than features.
 
 Clients read the catalog, send user actions, and keep their own
@@ -18,7 +18,7 @@ the path that is only fine for a few thousand.
 
 ## Architecture decisions
 
-- Server: Go and SQLite, developed on a Debian Linux VM.
+- Server: Go and PostgreSQL, deployed as one Docker Compose service.
 - A song is its song_id. Paths are not sent to devices. Hash identifies
 the current bytes, with the in-place update in Library and identity.
 - Catalog changes and user actions share one append-only log.
@@ -27,7 +27,7 @@ A device keeps one cursor.
 - The server durably stores accepted actions and canonical state.
 - A device hydrates from one consistent read, then applies actions
 after that cursor.
-- Keep the SQLite database on local disk.
+- Opus is a portable self-hosted service for homelabs or cloud hosts. Operators supply a PostgreSQL database, OIDC settings, and a read-only directory of music. Host storage may be local, NAS, or a cloud-mounted filesystem; provisioning and mounting storage belong to the deployment. Artwork cache is separate from durable database state.
 - The server does not search, play audio, cache songs for offline
 playback, or ship a native client.
 
@@ -118,32 +118,46 @@ exists.
 
 ### Authentication
 
-- Soft-launch auth is HS256 JWTs (finance-server shaped), not Apple or
-Google identity tokens. The API is assumed reachable only on LAN or
-WireGuard. `jwt_secret` must be strong and unique. Production OIDC is
-out of scope until that assumption changes.
-- Access tokens carry `sub`, `iss`, `aud`, `iat`, `exp`. `sub` is the
-Opus user id. Library routes verify the Bearer JWT locally; there is
-no opaque session table on the request path. A user id in an action
-body is not the binding. `X-User-Id` is not an identity.
-- `POST /auth/dev/token` accepts `{"userId"}` when `auth_mode=dev`.
-Success is `{"accessToken","expiresAt"}` (`expiresAt` is unix
-seconds). Default lifetime is 30 days. When `auth_mode` is not `dev`,
-that route is `404`. A user id not in `authorized_users` is `403`.
-Missing or empty `userId` is `400`. There is no `POST /auth/session`.
+The deployment supplies a public HTTPS endpoint and ingress controls. `/inventory.json` and `/rescan` are unauthenticated maintenance endpoints exposing catalog paths or triggering scans; restrict them to trusted operators at ingress. They must not be publicly exposed.
+
+- OIDC is the sole runtime authentication mechanism. Clients present
+Pocket ID API access tokens (`Authorization: Bearer`). Opus verifies
+signature, allowed asymmetric algorithms, issuer, expiry, audience
+(configured `oidc_audience`, string or array), and permission
+`opus:access` via discovery/JWKS from the configured issuer only.
+Invalid credentials are `401`. Temporary database lookup or discovery/JWKS outages are
+`503` so clients keep offline data instead of forcing re-sign-in.
+- Access-token `sub` is the Pocket ID subject, not the Opus user id.
+Opus maps `(issuer, subject)` to a durable Opus user id via
+`oidc_identities`. Do not rewrite historical user ids. Do not
+auto-merge by email. Operator binding: `docker compose exec opus /app/opus-bind-oidc -database-url-file /run/secrets/database-url`
+(dry-run supported). Possession of any valid Pocket ID login does not
+grant library access; the mapped user id must be in
+`authorized_users`. New enrollment is operator-explicit.
+- `POST /auth/session` verifies the access token, resolves an existing
+binding, and returns `{"userId"}`. It does not mint tokens. Unbound
+identities are `403` (`identity not enrolled`). Non-allowlisted
+mapped users are `403`. Authenticated library routes require a
+binding and allowlist membership; unbound or disallowed identities receive 403, and these routes do not create users. A user id
+in an action body is not the binding. `X-User-Id` is not an identity.
+There is no opaque session table on the request path. There is no
+`POST /auth/dev/token`.
 - Library routes (`/snapshot.json`, `/actions`, `/songs/{id}`,
 `/artwork/{hash}`) require `Authorization: Bearer <accessToken>`.
-Missing, invalid, or expired JWT is `401`. `sub` must be in
-`authorized_users`.
-- Config: `music_root`, `authorized_users` (comma-separated opaque
-user ids the operator chooses), `jwt_secret`, `auth_mode` (`dev` or `off`; reject other values), and
-optional `jwt_issuer` / `jwt_audience` (defaults `opus` /
-`opus-clients`). Reject unknown or removed keys
-(`google_client_id`, `apple_client_ids`). Tokens and secrets are not
-written to logs. An existing unused `sessions` table is left in place;
-do not drop it without explicit authorization.
+- Config: `music_root`, `database_url_file`, `authorized_users` (comma-separated opaque
+user ids the operator chooses), `oidc_issuer`, `oidc_audience`,
+`oidc_required_permission`, and optional `oidc_jwks_cache_seconds`
+(default 3600, minimum 60). Fail startup when OIDC settings are
+missing or invalid. Reject unknown or removed keys (`jwt_secret`,
+`auth_mode`, `jwt_issuer`, `jwt_audience`, `google_client_id`,
+`apple_client_ids`). Tokens and secrets are not written to logs. An
+existing unused `sessions` table is left in place; do not drop it
+without explicit authorization. Spec:
+[Pocket ID OIDC](docs/superpowers/archive/specs/2026-12-14-pocket-id-oidc-auth-design.md).
 
 ### Synchronization and recovery
+
+- PostgreSQL writers acquire one transaction-scoped advisory lock per library schema before reading or allocating action sequences. Sequence allocation and commit are ordered so a client cannot advance past a later-committing action. Bootstrap uses a read-only REPEATABLE READ transaction.
 
 - Support retries after timeouts, disconnects, and process restarts.
 - One server sequence orders catalog changes and user actions.
@@ -160,9 +174,7 @@ match the client. The client bootstraps again instead of skipping
 data.
 - A new device must recover synchronized user state from the server.
 Unsynchronized events cannot be recovered from a lost device.
-- library_id stays fixed for the life of one database file. Noticing
-that the file was replaced by a different library, and forcing a new
-bootstrap from that change, is Day 2.
+- library_id stays fixed for the life of one PostgreSQL database. A fresh database has a new library_id and requires client bootstrap. The PostgreSQL cutover starts with a fresh catalog; SQLite history is not imported. Later resets require explicit operator authorization.
 - A later optional SSE endpoint may nudge open clients when seq
 advances. Nudge only: latest seq or keepalive comments, never action
 bodies. Clients still catch up with GET /actions?since=. A missed
@@ -171,30 +183,18 @@ seq-returning keepalive for clients that already pull on foreground.
 
 ### Release and service
 
-- A GitHub release builds the server binary for linux/amd64 and
-linux/arm64.
-- The install instructions are in README.md. They download the latest
-install.sh and run it. A checkout is not required. That script
-installs the binary, unit, uninstaller, and conf. It does not enable
-or start the service; it prints the next steps (edit the conf, then
-enable and start). When the binary and configuration are already
-present, the same script upgrades: it replaces the binary, the unit,
-and uninstall.sh, and appends config keys that are not set yet.
-- After the operator enables the service, it starts at boot and
-restarts on failure. The service runs as the opus user, which needs
-read access to the music folder.
-- uninstall.sh is installed next to the binary at
-/usr/local/bin/uninstall.sh. It removes the service and the binary.
-It asks whether to leave the database and artwork cache, or to
-remove those too. --keep-data and --purge make that choice without
-asking. The conf file and the music folder stay.
-- The server reads /etc/opus/opus.conf. The installer ships the
-default conf. The operator sets music_root, authorized_users,
-jwt_secret, and auth_mode before enabling the service. The database
-path and scan interval stay server defaults.
-The listen address defaults to 0.0.0.0:80. The systemd unit grants
-CAP_NET_BIND_SERVICE so the opus user can bind port 80. The database
-and the artwork cache live under /var/lib/opus.
+- Go 1.26 is the minimum development toolchain; the container build pins Go 1.27.3 and CI also tests the declared minimum.
+- Opus owns its Dockerfile, portable `compose.yml`, configuration example, PostgreSQL schema/migrations, and CI checks. The application has no dependency on a particular homelab, IP address, domain, proxy, tunnel, or SMB implementation.
+- Compose accepts `OPUS_MUSIC_PATH` as the existing host directory and mounts it read-only at `/mnt/music`. It must not create a missing directory. NAS-backed deployments disable Docker restarts under a mount-ordered supervisor that checks the mountpoint before each start and stops the container if the mount disappears. The deployment mounts NAS storage before starting Opus and keeps that mount available; Opus never mounts shares or handles NAS credentials.
+- Without `-config` or `-root`, the server reads `OPUS_MUSIC_ROOT`, `OPUS_DATABASE_URL_FILE`, `OPUS_AUTHORIZED_USERS`, `OPUS_OIDC_ISSUER`, `OPUS_OIDC_AUDIENCE`, `OPUS_OIDC_REQUIRED_PERMISSION`, and optional `OPUS_OIDC_JWKS_CACHE_SECONDS`. Invalid or missing authentication settings fail startup. `-config` selects file configuration instead; `-root` remains inventory-only and refuses user API access.
+- Compose reads deployment values from an untracked `.env`, uses a protected connection file mounted at `/run/secrets/database-url`, and stores disposable artwork in a named volume. The image runs as UID/GID 65532 with read-only source music and root filesystem.
+- `OPUS_IMAGE` selects the image tag; operators may build it with Compose or use an image from their own registry. The default is a local build; no public registry image is currently published. `OPUS_BIND_ADDRESS` and `OPUS_PORT` select the host binding (defaults `127.0.0.1:8080`); public HTTPS belongs to the deployment's proxy or ingress.
+- `homelab-server` owns only this operator's environment values, secret provisioning, NAS mount, startup ordering, ingress, DNS, and backup/recovery procedures. Its Compose override references the application Compose file and does not duplicate application service configuration. A new checkout configuration is applied deliberately; changing repository files does not change an existing deployment.
+- PostgreSQL integration tests require `OPUS_TEST_DATABASE_URL_FILE`, naming a protected connection file for the separate `opus_test` database. Each test gets an isolated temporary schema. Tests never use production databases.
+- The versioned PostgreSQL schema is embedded in the binary and applied transactionally at startup. Unsupported schema versions fail startup. Future changes preserve existing data through explicit migrations.
+- Docker Compose is the only supported deployment. There is no native installer, uninstaller, systemd application unit, or GitHub binary-release pipeline. CI tests and builds the container without publishing it.
+
+Run a checkout with `cp .env.example .env`, edit its deployment values, create the protected connection file readable by UID 65532, then `docker compose --env-file .env up -d --build`. The existing music directory must already be mounted and readable. PostgreSQL must be reachable from the container; its localhost is not the host. Review `docker compose --env-file .env config --quiet` first. Use `/app/opus-bind-oidc` inside the container to enroll explicit issuer/subject bindings; the issuer defaults only to `OPUS_OIDC_ISSUER`, never to a personal domain.
 
 ## Development strategy
 
@@ -256,11 +256,11 @@ writes, then catches up from the action log.
 
 - Accept play, finish, and skip with the definitions above. A retry
 of the same action id does not apply twice.
-- Soft-launch JWT auth: mint via POST /auth/dev/token when
-auth_mode=dev; library routes require a Bearer access token whose
-sub is in authorized_users.
-- A GitHub release produces the server binary.
-- systemd runs the server on the Debian host.
+- Pocket ID OIDC auth: verify access tokens via discovery/JWKS;
+map (issuer, subject) to Opus user ids; POST /auth/session resolves
+bindings; library routes require a bound allowlisted user.
+- CI validates and builds the Docker image.
+- Docker Compose runs the server on the application VM.
 
 ### Day 2
 
@@ -281,4 +281,4 @@ own index.
 - Spotify Connect-style remote playback.
 - Recommendations, YouTube integration, or polished UI.
 - Microservices, brokers, distributed databases, or plugin frameworks.
-- Public exposure or production data migration.
+- Importing the retired SQLite server database.

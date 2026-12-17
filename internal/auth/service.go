@@ -1,33 +1,32 @@
 package auth
 
 import (
+	"context"
 	"errors"
 	"strings"
-	"time"
 )
 
 var (
-	ErrUnauthorized    = errors.New("unauthorized")
-	ErrNotAllowlisted  = errors.New("not allowlisted")
-	ErrInvalidToken    = errors.New("invalid access token")
-	ErrDevMintDisabled = errors.New("dev token minting is disabled")
+	ErrUnauthorized   = errors.New("unauthorized")
+	ErrNotAllowlisted = errors.New("not allowlisted")
+	ErrNotEnrolled    = errors.New("identity not enrolled")
+	ErrInvalidToken   = errors.New("invalid access token")
 )
 
+// IdentityStore resolves and binds Pocket ID subjects to Opus user ids.
+type IdentityStore interface {
+	LookupOIDCIdentity(issuer, subject string) (userID string, ok bool, err error)
+	BindOIDCIdentity(issuer, subject, userID string) error
+}
+
 type Config struct {
-	JWTSecret       string
-	AuthMode        string
-	JWTIssuer       string
-	JWTAudience     string
+	OIDC            OIDCSettings
 	AuthorizedUsers map[string]struct{}
-	AccessTokenTTL  time.Duration
 }
 
 func (c Config) Validate() error {
-	if len(c.JWTSecret) < 32 {
-		return errors.New("jwt_secret must contain at least 32 bytes")
-	}
-	if c.AuthMode != "dev" && c.AuthMode != "off" {
-		return errors.New("auth_mode must be dev or off")
+	if err := c.OIDC.Validate(); err != nil {
+		return err
 	}
 	if len(c.AuthorizedUsers) == 0 {
 		return errors.New("authorized_users is required")
@@ -46,64 +45,73 @@ func (c Config) Validate() error {
 }
 
 type Service struct {
-	Config Config
-	Now    func() time.Time
+	Config     Config
+	Verifier   TokenVerifier
+	Identities IdentityStore
 }
 
-func New(cfg Config) *Service {
-	if cfg.JWTIssuer == "" {
-		cfg.JWTIssuer = "opus"
+func New(cfg Config, identities IdentityStore) *Service {
+	return &Service{
+		Config:     cfg,
+		Verifier:   NewPocketIDTokenVerifier(cfg.OIDC),
+		Identities: identities,
 	}
-	if cfg.JWTAudience == "" {
-		cfg.JWTAudience = "opus-clients"
-	}
-	if cfg.AccessTokenTTL == 0 {
-		cfg.AccessTokenTTL = 30 * 24 * time.Hour
-	}
-	return &Service{Config: cfg, Now: time.Now}
 }
 
-func (s *Service) MintDevToken(userID string) (string, time.Time, error) {
-	if s.Config.AuthMode != "dev" {
-		return "", time.Time{}, ErrDevMintDisabled
-	}
-	userID = strings.TrimSpace(userID)
-	if userID == "" {
-		return "", time.Time{}, ErrInvalidToken
-	}
-	if err := s.Config.Validate(); err != nil {
-		return "", time.Time{}, err
-	}
-	if _, ok := s.Config.AuthorizedUsers[userID]; !ok {
-		return "", time.Time{}, ErrNotAllowlisted
-	}
-	now := s.Now().Unix()
-	exp := time.Unix(now, 0).Add(s.Config.AccessTokenTTL).Unix()
-	if exp <= now {
-		return "", time.Time{}, ErrInvalidToken
-	}
-	token, err := signHS256(s.Config.JWTSecret, jwtClaims{Subject: userID, Issuer: s.Config.JWTIssuer, Audience: s.Config.JWTAudience, IssuedAt: &now, ExpiresAt: &exp})
-	return token, time.Unix(exp, 0), err
-}
-
+// UserFromBearer verifies the Pocket ID access token and maps it to an Opus user id.
 func (s *Service) UserFromBearer(header string) (string, error) {
-	fields := strings.Fields(header)
-	if len(fields) != 2 || !strings.EqualFold(fields[0], "Bearer") || len(s.Config.JWTSecret) < 32 {
-		return "", ErrUnauthorized
-	}
-	claims, err := verifyHS256(s.Config.JWTSecret, fields[1])
+	token, err := bearerToken(header)
 	if err != nil {
 		return "", ErrUnauthorized
 	}
-	now := s.Now().Unix()
-	if claims.Subject == "" || claims.Issuer != s.Config.JWTIssuer || claims.Audience != s.Config.JWTAudience || claims.IssuedAt == nil || claims.ExpiresAt == nil {
+	claims, err := s.Verifier.Verify(context.Background(), token)
+	if err != nil {
+		if errors.Is(err, ErrOIDCUnavailable) {
+			return "", ErrOIDCUnavailable
+		}
 		return "", ErrUnauthorized
 	}
-	if *claims.IssuedAt > now || *claims.ExpiresAt <= now || *claims.ExpiresAt <= *claims.IssuedAt || (claims.NotBefore != nil && *claims.NotBefore > now) {
+	return s.resolveAuthorizedUser(claims)
+}
+
+// ResolveSession verifies the token and returns the mapped Opus user id for bootstrap.
+func (s *Service) ResolveSession(header string) (string, error) {
+	token, err := bearerToken(header)
+	if err != nil {
 		return "", ErrUnauthorized
 	}
-	if _, ok := s.Config.AuthorizedUsers[claims.Subject]; !ok {
+	claims, err := s.Verifier.Verify(context.Background(), token)
+	if err != nil {
+		if errors.Is(err, ErrOIDCUnavailable) {
+			return "", ErrOIDCUnavailable
+		}
 		return "", ErrUnauthorized
 	}
-	return claims.Subject, nil
+	return s.resolveAuthorizedUser(claims)
+}
+
+func (s *Service) resolveAuthorizedUser(claims AccessTokenClaims) (string, error) {
+	if s.Identities == nil {
+		return "", ErrUnauthorized
+	}
+	issuer := strings.TrimRight(claims.Issuer, "/")
+	userID, ok, err := s.Identities.LookupOIDCIdentity(issuer, claims.Subject)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", ErrNotEnrolled
+	}
+	if _, allowed := s.Config.AuthorizedUsers[userID]; !allowed {
+		return "", ErrNotAllowlisted
+	}
+	return userID, nil
+}
+
+func bearerToken(header string) (string, error) {
+	fields := strings.Fields(header)
+	if len(fields) != 2 || !strings.EqualFold(fields[0], "Bearer") || fields[1] == "" {
+		return "", ErrUnauthorized
+	}
+	return fields[1], nil
 }

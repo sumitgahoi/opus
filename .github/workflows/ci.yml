@@ -1,0 +1,42 @@
+name: CI
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: opus_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-only
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d opus_test"
+          --health-interval 2s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Provision restricted test role
+        run: |
+          docker exec ${{ job.services.postgres.id }} psql -U postgres -d opus_test -v ON_ERROR_STOP=1 -c "CREATE ROLE opus_test LOGIN PASSWORD 'ci-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS; ALTER DATABASE opus_test OWNER TO opus_test; REVOKE ALL ON SCHEMA public FROM PUBLIC; GRANT USAGE, CREATE ON SCHEMA public TO opus_test;"
+      - name: Test and vet
+        env:
+          OPUS_TEST_DATABASE_URL_FILE: /tmp/opus-test-url
+        run: |
+          umask 077
+          printf '%s\n' 'postgres://opus_test:ci-only@localhost:5432/opus_test?sslmode=disable' > "$OPUS_TEST_DATABASE_URL_FILE"
+          go test ./...
+          go test -race ./internal/inventory -run 'TestConcurrent|TestWriterCannot|TestBootstrapMisses'
+          go vet ./...
+      - name: Validate portable Compose and build image
+        run: |
+          docker compose --env-file .env.example config --quiet
+          docker compose --env-file .env.example build

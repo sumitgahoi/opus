@@ -69,7 +69,7 @@ func CleanRoot(root string) (string, error) {
 // Scan reads root and stores the inventory.
 // A failure while reading leaves the stored inventory unchanged.
 func Scan(root string, store *Store) error {
-	return scan(root, store, store.skipDB, func(name string) (io.ReadCloser, error) {
+	return scan(root, store, store.skipCache, func(name string) (io.ReadCloser, error) {
 		return os.Open(name)
 	}, newStoreCatalog(nil))
 }

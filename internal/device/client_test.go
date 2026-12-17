@@ -3,6 +3,7 @@ package device
 import (
 	"encoding/json"
 	"errors"
+	"opus/internal/testdb"
 	"path/filepath"
 	"testing"
 
@@ -264,7 +265,7 @@ func sameIDs(got []string, want ...string) bool {
 
 func openInventory(t *testing.T) *inventory.Store {
 	t.Helper()
-	s, err := inventory.Open(filepath.Join(t.TempDir(), "inventory.db"))
+	s, err := inventory.Open(testdb.URL(t), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

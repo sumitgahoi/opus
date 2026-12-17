@@ -4,3 +4,8 @@
 /bin/
 *.db.*
 .worktrees/
+
+.env
+.env.*
+!.env.example
+secrets/

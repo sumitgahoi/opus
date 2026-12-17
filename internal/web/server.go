@@ -61,7 +61,7 @@ func (h *Handler) Start(interval time.Duration) {
 func (h *Handler) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", h.health)
-	mux.HandleFunc("POST /auth/dev/token", h.authDevToken)
+	mux.HandleFunc("POST /auth/session", h.authSession)
 	mux.HandleFunc("GET /inventory.json", h.inventory)
 	mux.HandleFunc("GET /snapshot.json", h.snapshot)
 	mux.HandleFunc("GET /songs/{id}", h.song)
@@ -90,40 +90,29 @@ func (h *Handler) inventory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, doc)
 }
 
-func (h *Handler) authDevToken(w http.ResponseWriter, r *http.Request) {
-	if h.Auth == nil || h.Auth.Config.AuthMode != "dev" {
-		writeError(w, http.StatusNotFound, "not found")
+func (h *Handler) authSession(w http.ResponseWriter, r *http.Request) {
+	if h.Auth == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	var body struct {
-		UserID string `json:"userId"`
-	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-	if err := dec.Decode(&body); err != nil || strings.TrimSpace(body.UserID) == "" {
-		writeError(w, http.StatusBadRequest, "invalid user id")
-		return
-	}
-	if err := dec.Decode(new(any)); err != io.EOF {
-		writeError(w, http.StatusBadRequest, "invalid request")
-		return
-	}
-	token, expiresAt, err := h.Auth.MintDevToken(body.UserID)
+	userID, err := h.Auth.ResolveSession(r.Header.Get("Authorization"))
 	switch {
-	case errors.Is(err, auth.ErrDevMintDisabled):
-		writeError(w, http.StatusNotFound, "not found")
+	case errors.Is(err, auth.ErrOIDCUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "identity provider unavailable")
+	case errors.Is(err, auth.ErrNotEnrolled):
+		writeError(w, http.StatusForbidden, "identity not enrolled")
 	case errors.Is(err, auth.ErrNotAllowlisted):
 		writeError(w, http.StatusForbidden, "account not allowed")
-	case errors.Is(err, auth.ErrInvalidToken):
-		writeError(w, http.StatusBadRequest, "invalid user id")
+	case errors.Is(err, auth.ErrUnauthorized), errors.Is(err, auth.ErrInvalidToken):
+		writeError(w, http.StatusUnauthorized, "unauthorized")
 	case err != nil:
-		log.Print("auth: token mint failed")
-		writeError(w, http.StatusInternalServerError, "token could not be issued")
+		log.Print("authentication: identity lookup failed")
+		writeError(w, http.StatusServiceUnavailable, "authentication unavailable")
 	default:
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, struct {
-			AccessToken string `json:"accessToken"`
-			ExpiresAt   int64  `json:"expiresAt"`
-		}{token, expiresAt.Unix()})
+			UserID string `json:"userId"`
+		}{userID})
 	}
 }
 
@@ -222,18 +211,33 @@ func (h *Handler) snapshot(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, cat)
 }
 
-// requireUser verifies the JWT subject from Authorization: Bearer.
+// requireUser verifies the Pocket ID access token and resolves the Opus user id.
 func (h *Handler) requireUser(w http.ResponseWriter, r *http.Request) (string, bool) {
 	if h.Auth == nil {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return "", false
 	}
 	userID, err := h.Auth.UserFromBearer(r.Header.Get("Authorization"))
-	if err != nil {
+	switch {
+	case errors.Is(err, auth.ErrOIDCUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "identity provider unavailable")
+		return "", false
+	case errors.Is(err, auth.ErrNotEnrolled):
+		writeError(w, http.StatusForbidden, "identity not enrolled")
+		return "", false
+	case errors.Is(err, auth.ErrNotAllowlisted):
+		writeError(w, http.StatusForbidden, "account not allowed")
+		return "", false
+	case errors.Is(err, auth.ErrUnauthorized), errors.Is(err, auth.ErrInvalidToken):
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return "", false
+	case err != nil:
+		log.Print("authentication: identity lookup failed")
+		writeError(w, http.StatusServiceUnavailable, "authentication unavailable")
+		return "", false
+	default:
+		return userID, true
 	}
-	return userID, true
 }
 
 // song sends the bytes of one present copy. The id is the song; the path

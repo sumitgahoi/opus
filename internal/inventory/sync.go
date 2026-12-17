@@ -74,14 +74,14 @@ func (s *Store) Accept(userID, deviceID string, in Submit) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	tx, err := s.db.Begin()
+	tx, err := s.beginWrite()
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
 
 	var present int
-	err = tx.QueryRow(`SELECT 1 FROM assets WHERE id = ?`, in.SongID).Scan(&present)
+	err = tx.QueryRow(`SELECT 1 FROM assets WHERE id = $1`, in.SongID).Scan(&present)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, ErrSongNotFound
 	}
@@ -92,7 +92,7 @@ func (s *Store) Accept(userID, deviceID string, in Submit) (int64, error) {
 	var existingSeq int64
 	var existingType, existingSong string
 	var existingPayload []byte
-	err = tx.QueryRow(`SELECT seq, action_type, song_id, payload FROM actions WHERE action_id = ?`, in.ActionID).
+	err = tx.QueryRow(`SELECT seq, action_type, song_id, payload FROM actions WHERE action_id = $1`, in.ActionID).
 		Scan(&existingSeq, &existingType, &existingSong, &existingPayload)
 	if err == nil {
 		previous, _, perr := CanonicalUserPayload(existingType, existingPayload)
@@ -116,14 +116,11 @@ func (s *Store) Accept(userID, deviceID string, in Submit) (int64, error) {
 	if in.OccurredAtMs != nil {
 		occurred = sql.NullInt64{Int64: *in.OccurredAtMs, Valid: true}
 	}
-	res, err := tx.Exec(`
+	var seq int64
+	err = tx.QueryRow(`
 		INSERT INTO actions (action_id, user_id, device_id, song_id, action_type, occurred_at_ms, received_at_ms, payload)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		in.ActionID, userID, device, in.SongID, in.Type, occurred, s.nowMS(), payload)
-	if err != nil {
-		return 0, err
-	}
-	seq, err := res.LastInsertId()
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING seq`,
+		in.ActionID, userID, device, in.SongID, in.Type, occurred, s.nowMS(), []byte(payload)).Scan(&seq)
 	if err != nil {
 		return 0, err
 	}
@@ -155,7 +152,7 @@ func (s *Store) ActionsAfter(userID string, seq int64) ([]Action, error) {
 	rows, err := s.db.Query(`
 		SELECT seq, action_id, user_id, device_id, song_id, action_type, occurred_at_ms, received_at_ms, payload
 		FROM actions
-		WHERE seq > ? AND (user_id IS NULL OR user_id = ?)
+		WHERE seq > $1 AND (user_id IS NULL OR user_id = $2)
 		ORDER BY seq`, seq, userID)
 	if err != nil {
 		return nil, err
@@ -236,36 +233,36 @@ func reduceUserAction(tx *sql.Tx, userID, songID, typ string, listened int64, oc
 		}
 		_, err := tx.Exec(`
 			INSERT INTO analytics (user_id, song_id, play_count, listened_ms, last_played_at_ms)
-			VALUES (?, ?, 1, ?, ?)
+			VALUES ($1, $2, 1, $3, $4)
 			ON CONFLICT (user_id, song_id) DO UPDATE SET
-				play_count = play_count + 1,
-				listened_ms = listened_ms + excluded.listened_ms,
+				play_count = analytics.play_count + 1,
+				listened_ms = analytics.listened_ms + excluded.listened_ms,
 				last_played_at_ms = COALESCE(excluded.last_played_at_ms, analytics.last_played_at_ms)`,
 			userID, songID, listened, at)
 		return err
 	case "finish":
 		_, err := tx.Exec(`
 			INSERT INTO analytics (user_id, song_id, finished_count)
-			VALUES (?, ?, 1)
-			ON CONFLICT (user_id, song_id) DO UPDATE SET finished_count = finished_count + 1`,
+			VALUES ($1, $2, 1)
+			ON CONFLICT (user_id, song_id) DO UPDATE SET finished_count = analytics.finished_count + 1`,
 			userID, songID)
 		return err
 	case "skip":
 		_, err := tx.Exec(`
 			INSERT INTO analytics (user_id, song_id, skip_count)
-			VALUES (?, ?, 1)
-			ON CONFLICT (user_id, song_id) DO UPDATE SET skip_count = skip_count + 1`,
+			VALUES ($1, $2, 1)
+			ON CONFLICT (user_id, song_id) DO UPDATE SET skip_count = analytics.skip_count + 1`,
 			userID, songID)
 		return err
 	case "like":
 		// A song already liked keeps its place.
 		_, err := tx.Exec(`
-			INSERT INTO liked (user_id, song_id) VALUES (?, ?)
+			INSERT INTO liked (user_id, song_id) VALUES ($1, $2)
 			ON CONFLICT (user_id, song_id) DO NOTHING`,
 			userID, songID)
 		return err
 	case "unlike":
-		_, err := tx.Exec(`DELETE FROM liked WHERE user_id = ? AND song_id = ?`, userID, songID)
+		_, err := tx.Exec(`DELETE FROM liked WHERE user_id = $1 AND song_id = $2`, userID, songID)
 		return err
 	default:
 		return ErrAction
@@ -417,6 +414,6 @@ func appendAction(tx *sql.Tx, songID, typ string, received int64, payload []byte
 	}
 	_, err = tx.Exec(`
 		INSERT INTO actions (action_id, song_id, action_type, received_at_ms, payload)
-		VALUES (?, ?, ?, ?, ?)`, id, songID, typ, received, payload)
+		VALUES ($1, $2, $3, $4, $5)`, id, songID, typ, received, payload)
 	return err
 }

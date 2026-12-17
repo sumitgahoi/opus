@@ -1,0 +1,11 @@
+.git
+.worktrees
+bin
+*.db
+*.db-*
+*.db.*
+*.env
+.env
+secrets
+
+.env.*

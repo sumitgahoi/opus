@@ -13,7 +13,7 @@ log, and sync paths fluent at that size (see Scale in REQUIREMENTS.md).
 - Challenge unnecessary complexity.
 - Use the Go standard library where practical.
 - Add dependencies only for a concrete need; explain the choice briefly.
-- Use SQLite directly with explicit SQL and transactions.
+- Use PostgreSQL directly with explicit SQL and transactions. SQLite remains only in the simulated device test harness.
 - Avoid speculative abstractions, generic sync engines, and frameworks.
 - Do not add documentation. REQUIREMENTS.md is the only product
   document. Change it only to record a decision the current milestone

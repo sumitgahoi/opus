@@ -185,7 +185,7 @@ func TestDeletedStoreCoverRefillsFromCatalog(t *testing.T) {
 		t.Fatalf("artwork = %q", cat.Songs[0].Artwork)
 	}
 	var payload string
-	if err := s.db.QueryRow(`SELECT payload FROM actions WHERE seq = ?`, cat.Seq).Scan(&payload); err != nil {
+	if err := s.db.QueryRow(`SELECT payload FROM actions WHERE seq = $1`, cat.Seq).Scan(&payload); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(payload, other.Hash) {

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"opus/internal/testdb"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"opus/internal/auth"
+	"opus/internal/authtest"
 	"opus/internal/inventory"
 )
 
@@ -135,7 +137,7 @@ func TestFailedRescanLeavesInventory(t *testing.T) {
 
 func openStore(t *testing.T) *inventory.Store {
 	t.Helper()
-	store, err := inventory.Open(filepath.Join(t.TempDir(), "inventory.db"))
+	store, err := inventory.Open(testdb.URL(t), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,19 +156,16 @@ func serve(t *testing.T, root string, store *inventory.Store) (*httptest.Server,
 
 func testAuth(t *testing.T) *auth.Service {
 	t.Helper()
-	return auth.New(auth.Config{
-		JWTSecret:       "test-secret-at-least-32-bytes-long!!",
-		AuthMode:        "dev",
-		AuthorizedUsers: map[string]struct{}{"ada": {}, "bea": {}},
-	})
+	ids := authtest.NewMemoryIdentities()
+	_ = ids.BindOIDCIdentity(authtest.Settings().Issuer, "sub-ada", "ada")
+	_ = ids.BindOIDCIdentity(authtest.Settings().Issuer, "sub-bea", "bea")
+	return authtest.Service(t, ids)
 }
 
 func bearer(t *testing.T, h *Handler, user string) string {
 	t.Helper()
-	token, _, err := h.Auth.MintDevToken(user)
-	if err != nil {
-		t.Fatal(err)
-	}
+	subject := "sub-" + user
+	token := authtest.Mint(t, map[string]any{"sub": subject})
 	return token
 }
 
@@ -589,70 +588,57 @@ func TestActionLogUsesJWTSubject(t *testing.T) {
 	}
 }
 
-func TestAuthDevToken(t *testing.T) {
+func TestAuthSession(t *testing.T) {
 	store := openStore(t)
 	svc := testAuth(t)
-	now := time.Unix(1767323045, 0)
-	svc.Now = func() time.Time { return now }
 	handler := New(t.TempDir(), store, svc).Routes()
-	for _, tc := range []struct {
-		body   string
-		status int
-	}{
-		{`{}`, 400}, {`{"userId":""}`, 400}, {`{"userId":"   "}`, 400}, {`null`, 400}, {`{"userId":1}`, 400}, {`{`, 400},
-		{`{"userId":"ada"} {}`, 400},
-		{`{"userId":"eve"}`, 403}, {`{"userId":"ada"}`, 200},
-	} {
-		res := httptest.NewRecorder()
-		handler.ServeHTTP(res, httptest.NewRequest("POST", "/auth/dev/token", strings.NewReader(tc.body)))
-		if res.Code != tc.status {
-			t.Fatalf("mint status=%d want=%d", res.Code, tc.status)
-		}
-		if tc.status != 200 {
-			continue
-		}
-		var doc struct {
-			AccessToken string `json:"accessToken"`
-			ExpiresAt   int64  `json:"expiresAt"`
-		}
-		if err := json.Unmarshal(res.Body.Bytes(), &doc); err != nil {
-			t.Fatal(err)
-		}
-		if doc.AccessToken == "" || doc.ExpiresAt != 1769915045 {
-			t.Fatal("incorrect token response")
-		}
-		req := httptest.NewRequest("GET", "/snapshot.json", nil)
-		req.Header.Set("Authorization", "Bearer "+doc.AccessToken)
-		req.Header.Set("X-User-Id", "bea")
-		snap := httptest.NewRecorder()
-		handler.ServeHTTP(snap, req)
-		if snap.Code != 200 {
-			t.Fatalf("snapshot status=%d", snap.Code)
-		}
+
+	unbound := authtest.Mint(t, map[string]any{"sub": "unbound-subject"})
+	res := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/auth/session", nil)
+	req.Header.Set("Authorization", "Bearer "+unbound)
+	handler.ServeHTTP(res, req)
+	if res.Code != http.StatusForbidden {
+		t.Fatalf("unbound status=%d", res.Code)
+	}
+
+	token := bearer(t, nil, "ada")
+	res = httptest.NewRecorder()
+	req = httptest.NewRequest("POST", "/auth/session", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	handler.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("session status=%d body=%s", res.Code, res.Body.String())
+	}
+	var doc struct {
+		UserID string `json:"userId"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &doc); err != nil || doc.UserID != "ada" {
+		t.Fatalf("session body=%s err=%v", res.Body.String(), err)
+	}
+
+	snap := httptest.NewRecorder()
+	sreq := httptest.NewRequest("GET", "/snapshot.json", nil)
+	sreq.Header.Set("Authorization", "Bearer "+token)
+	sreq.Header.Set("X-User-Id", "bea")
+	handler.ServeHTTP(snap, sreq)
+	if snap.Code != 200 {
+		t.Fatalf("snapshot status=%d", snap.Code)
 	}
 }
 
-func TestAuthDevTokenDisabled(t *testing.T) {
-	for _, mode := range []string{"off", "", "dev"} {
-		svc := testAuth(t)
-		svc.Config.AuthMode = mode
-		if mode == "dev" {
-			svc = nil
-		}
-		handler := New(t.TempDir(), openStore(t), svc).Routes()
-		for _, body := range []string{`{"userId":"ada"}`, `{}`, `not json`} {
-			res := httptest.NewRecorder()
-			handler.ServeHTTP(res, httptest.NewRequest("POST", "/auth/dev/token", strings.NewReader(body)))
-			if res.Code != 404 {
-				t.Fatalf("disabled mint status=%d", res.Code)
-			}
-		}
+func TestDevTokenRouteRemoved(t *testing.T) {
+	handler := New(t.TempDir(), openStore(t), testAuth(t)).Routes()
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, httptest.NewRequest("POST", "/auth/dev/token", strings.NewReader(`{"userId":"ada"}`)))
+	if res.Code != 404 {
+		t.Fatalf("dev token status=%d", res.Code)
 	}
 }
 
 func TestRemovedAuthRoutes(t *testing.T) {
 	handler := New(t.TempDir(), openStore(t), testAuth(t)).Routes()
-	for _, path := range []string{"/auth/google", "/auth/apple", "/auth/session"} {
+	for _, path := range []string{"/auth/google", "/auth/apple"} {
 		res := httptest.NewRecorder()
 		handler.ServeHTTP(res, httptest.NewRequest("POST", path, strings.NewReader(`{}`)))
 		if res.Code != 404 {
@@ -661,47 +647,39 @@ func TestRemovedAuthRoutes(t *testing.T) {
 	}
 }
 
-func TestLibraryRoutesRequireJWT(t *testing.T) {
+func TestLibraryRoutesRequireOIDC(t *testing.T) {
 	svc := testAuth(t)
-	svc.Now = func() time.Time { return time.Unix(1000, 0) }
-	token, _, err := svc.MintDevToken("ada")
-	if err != nil {
-		t.Fatal(err)
-	}
-	blocked, _, err := svc.MintDevToken("bea")
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := bearer(t, nil, "ada")
+	blocked := bearer(t, nil, "bea")
 	delete(svc.Config.AuthorizedUsers, "bea")
 	handler := New(t.TempDir(), openStore(t), svc).Routes()
+	expired := authtest.Mint(t, map[string]any{
+		"sub": "sub-ada",
+		"exp": time.Now().Add(-time.Hour).Unix(),
+	})
 	for _, endpoint := range []struct{ method, path string }{
 		{"GET", "/snapshot.json"}, {"GET", "/actions?since=0"}, {"POST", "/actions"}, {"GET", "/songs/absent"}, {"GET", "/artwork/absent"},
 	} {
-		for _, header := range []string{"", "Bearer opaque-session-token", "Bearer " + token + "x", "Bearer " + blocked} {
+		for _, header := range []string{"", "Bearer opaque-session-token", "Bearer " + token + "x", "Bearer " + blocked, "Bearer " + expired} {
 			req := httptest.NewRequest(endpoint.method, endpoint.path, nil)
 			req.Header.Set("Authorization", header)
 			req.Header.Set("X-User-Id", "ada")
 			res := httptest.NewRecorder()
 			handler.ServeHTTP(res, req)
-			if res.Code != 401 {
-				t.Fatalf("%s %s status=%d", endpoint.method, endpoint.path, res.Code)
+			expected := 401
+			if header == "Bearer "+blocked {
+				expected = 403
+			}
+			if res.Code != expected {
+				t.Fatalf("%s %s status=%d want=%d", endpoint.method, endpoint.path, res.Code, expected)
 			}
 		}
-		svc.Now = func() time.Time { return time.Unix(2593000, 0) }
-		req := httptest.NewRequest(endpoint.method, endpoint.path, nil)
-		req.Header.Set("Authorization", "Bearer "+token)
-		res := httptest.NewRecorder()
-		handler.ServeHTTP(res, req)
-		if res.Code != 401 {
-			t.Fatalf("expired %s status=%d", endpoint.path, res.Code)
-		}
-		svc.Now = func() time.Time { return time.Unix(1000, 0) }
 	}
 }
 
-func TestJWTDoesNotUseLegacySessions(t *testing.T) {
+func TestOIDCDoesNotUseLegacySessions(t *testing.T) {
 	store := openStore(t)
-	if _, err := store.DB().Exec(`INSERT INTO sessions (token,user_id,expires_at_ms) VALUES ('old-session','ada',4102444800000)`); err != nil {
+	if _, err := store.DB().Exec(`CREATE TABLE sessions (token TEXT PRIMARY KEY,user_id TEXT NOT NULL,expires_at_ms BIGINT NOT NULL); INSERT INTO sessions (token,user_id,expires_at_ms) VALUES ('old-session','ada',4102444800000)`); err != nil {
 		t.Fatal(err)
 	}
 	h := New(t.TempDir(), store, testAuth(t))
@@ -717,7 +695,6 @@ func TestJWTDoesNotUseLegacySessions(t *testing.T) {
 	if err := store.DB().QueryRow(`SELECT COUNT(*) FROM sessions WHERE token='old-session'`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("legacy data changed: %v", err)
 	}
-	// Only the throwaway test database loses this table, to prove JWT requests do not depend on it.
 	if _, err := store.DB().Exec(`DROP TABLE sessions`); err != nil {
 		t.Fatal(err)
 	}
@@ -726,7 +703,51 @@ func TestJWTDoesNotUseLegacySessions(t *testing.T) {
 	res = httptest.NewRecorder()
 	handler.ServeHTTP(res, req)
 	if res.Code != 200 {
-		t.Fatalf("JWT without sessions status=%d", res.Code)
+		t.Fatalf("OIDC without sessions status=%d", res.Code)
+	}
+}
+
+func TestOIDCIdentityIsolation(t *testing.T) {
+	store := openStore(t)
+	if err := store.BindOIDCIdentity(authtest.Settings().Issuer, "sub-ada", "ada"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BindOIDCIdentity(authtest.Settings().Issuer, "sub-bea", "bea"); err != nil {
+		t.Fatal(err)
+	}
+	svc := auth.New(authtest.TestConfig(), store)
+	svc.Verifier = authtest.Verifier(t)
+	handler := New(t.TempDir(), store, svc)
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "song.mp3"), []byte("song"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	handler.Root = root
+	if err := inventory.Scan(root, store); err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(handler.Routes())
+	t.Cleanup(ts.Close)
+
+	adaTok := authtest.Mint(t, map[string]any{"sub": "sub-ada"})
+	beaTok := authtest.Mint(t, map[string]any{"sub": "sub-bea"})
+	snap := getSnapshot(t, handler, ts.URL, adaTok)
+	if len(snap.Songs) == 0 {
+		t.Fatal("expected songs")
+	}
+	songID := snap.Songs[0].ID
+	body, _ := json.Marshal(map[string]any{
+		"actionId": "like-ada-1", "songId": songID, "type": "like", "payload": map[string]any{},
+	})
+	res := postJSON(t, ts.URL+"/actions", "phone-a", adaTok, body)
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("ada like status=%d", res.StatusCode)
+	}
+	beaSnap := getSnapshot(t, handler, ts.URL, beaTok)
+	if len(beaSnap.Liked) != 0 {
+		t.Fatalf("bea saw ada likes: %v", beaSnap.Liked)
 	}
 }
 

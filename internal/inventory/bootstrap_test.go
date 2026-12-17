@@ -55,17 +55,17 @@ func TestBootstrapAnalyticsFollowTheUser(t *testing.T) {
 	songID := mustSnapshot(t, s).Assets[0].ID
 	_, err := s.db.Exec(`
 		INSERT INTO actions (action_id, song_id, action_type, received_at_ms, payload)
-		VALUES ('scan-1', ?, 'song_upsert', 10, '{}')`, songID)
+		VALUES ('scan-1', $1, 'song_upsert', 10, '{}')`, songID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = s.db.Exec(`
 		INSERT INTO analytics (user_id, song_id, play_count, finished_count, skip_count, listened_ms)
-		VALUES ('ada', ?, 2, 1, 0, 5000)`, songID)
+		VALUES ('ada', $1, 2, 1, 0, 5000)`, songID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.Exec(`INSERT INTO liked (user_id, song_id) VALUES ('ada', ?)`, songID); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO liked (user_id, song_id) VALUES ('ada', $1)`, songID); err != nil {
 		t.Fatal(err)
 	}
 	ada := mustBootstrap(t, s, "ada")

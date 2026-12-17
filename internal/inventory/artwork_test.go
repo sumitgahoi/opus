@@ -105,7 +105,7 @@ func TestUnsetArtworkIsReadOnceWithoutChangingIdentity(t *testing.T) {
 	}
 	cat := mustBootstrap(t, s, "ada")
 	song := cat.Songs[0]
-	if _, err := s.db.Exec(`UPDATE assets SET artwork_hash = NULL, artwork_mime = NULL WHERE id = ?`, song.ID); err != nil {
+	if _, err := s.db.Exec(`UPDATE assets SET artwork_hash = NULL, artwork_mime = NULL WHERE id = $1`, song.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(filepath.Join(s.artworkDir(), song.Artwork)); err != nil {

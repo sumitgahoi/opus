@@ -1,6 +1,7 @@
 package inventory
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"errors"
@@ -13,7 +14,7 @@ import (
 	"strings"
 	"sync"
 
-	_ "modernc.org/sqlite"
+	_ "embed"
 )
 
 // ErrDifferentRoot means this database already inventories another folder.
@@ -48,10 +49,14 @@ type Snapshot struct {
 	Assets []Asset
 }
 
-// Store is the SQLite inventory. One store belongs to one music folder.
+//go:embed migrations/001_initial.sql
+var initialSchema string
+
+// Store is the PostgreSQL inventory. One store belongs to one music folder.
 type Store struct {
-	db   *sql.DB
-	path string
+	db           *sql.DB
+	databaseURL  string
+	artworkCache string
 
 	artMu   sync.Mutex
 	artLock map[string]*sync.Mutex
@@ -64,21 +69,25 @@ type Store struct {
 	afterSnapshot func()
 }
 
-// Open opens or creates the inventory database at path.
-func Open(path string) (*Store, error) {
-	abs, err := filepath.Abs(path)
+// Open connects to an existing PostgreSQL database and applies the versioned schema.
+func Open(databaseURL, artworkCache string) (*Store, error) {
+	if artworkCache == "" {
+		return nil, errors.New("artwork cache directory is required")
+	}
+	var err error
+	artworkCache, err = filepath.Abs(artworkCache)
 	if err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", abs)
+	db, err := connect(databaseURL, false)
 	if err != nil {
 		return nil, err
 	}
-	// One connection keeps the foreign_keys pragma in force and
-	// avoids SQLite being used from two connections at once.
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	s := &Store{db: db, path: abs}
+	s := &Store{db: db, databaseURL: databaseURL, artworkCache: artworkCache}
+	if artworkCache == "" {
+		db.Close()
+		return nil, errors.New("artwork cache directory is required")
+	}
 	if err := s.configure(); err != nil {
 		db.Close()
 		return nil, err
@@ -87,119 +96,49 @@ func Open(path string) (*Store, error) {
 }
 
 func (s *Store) configure() error {
-	if _, err := s.db.Exec(`PRAGMA foreign_keys = ON`); err != nil {
+	tx, err := s.beginWrite()
+	if err != nil {
 		return err
 	}
-	if _, err := s.db.Exec(`PRAGMA busy_timeout = 5000`); err != nil {
+	defer tx.Rollback()
+	if _, err = tx.Exec(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
 		return err
 	}
-	var journal string
-	if err := s.db.QueryRow(`PRAGMA journal_mode = WAL`).Scan(&journal); err != nil {
-		return err
-	}
-	var fk int
-	if err := s.db.QueryRow(`PRAGMA foreign_keys`).Scan(&fk); err != nil {
-		return err
-	}
-	if fk != 1 {
-		return errors.New("sqlite foreign keys are off")
-	}
-	if _, err := s.db.Exec(schema); err != nil {
-		return err
-	}
-	if _, err := s.db.Exec(`INSERT INTO meta (key, value) VALUES ('schema_version', '1') ON CONFLICT (key) DO NOTHING`); err != nil {
-		return err
-	}
-	if err := s.migrate(); err != nil {
-		return err
-	}
-	return s.ensureLibraryID()
-}
-
-func (s *Store) migrate() error {
 	var version string
-	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&version); err != nil {
+	err = tx.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&version)
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, err = tx.Exec(initialSchema); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(`INSERT INTO meta (key, value) VALUES ('schema_version', '1')`); err != nil {
+			return err
+		}
+	} else if err != nil {
 		return err
-	}
-	switch version {
-	case "1":
-		if err := s.ensureAddedAtColumn(); err != nil {
-			return err
-		}
-		if err := s.backfillAddedAt(); err != nil {
-			return err
-		}
-		if _, err := s.db.Exec(`UPDATE meta SET value = '2' WHERE key = 'schema_version'`); err != nil {
-			return err
-		}
-		return nil
-	case "2":
-		return nil
-	default:
+	} else if version != "1" {
 		return fmt.Errorf("unsupported inventory schema %s", version)
 	}
-}
-
-func (s *Store) ensureAddedAtColumn() error {
-	rows, err := s.db.Query(`PRAGMA table_info(assets)`)
+	id, err := newAssetID()
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull, pk int
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			return err
-		}
-		if name == "added_at_ms" {
-			return rows.Err()
-		}
-	}
-	if err := rows.Err(); err != nil {
+	if _, err = tx.Exec(`INSERT INTO library_state (singleton_id, library_id) VALUES (1, $1) ON CONFLICT (singleton_id) DO NOTHING`, id); err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`ALTER TABLE assets ADD COLUMN added_at_ms INTEGER NOT NULL DEFAULT 0`)
-	return err
+	return tx.Commit()
 }
 
-// backfillAddedAt sets missing stamps from the earliest catalog action for
-// that song, then the server clock for any song that still has none.
-func (s *Store) backfillAddedAt() error {
-	_, err := s.db.Exec(`
-		UPDATE assets
-		SET added_at_ms = (
-			SELECT MIN(received_at_ms) FROM actions
-			WHERE actions.song_id = assets.id
-		)
-		WHERE added_at_ms = 0
-			AND EXISTS (
-				SELECT 1 FROM actions WHERE actions.song_id = assets.id
-			)`)
+func (s *Store) beginWrite() (*sql.Tx, error) {
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	_, err = s.db.Exec(`UPDATE assets SET added_at_ms = ? WHERE added_at_ms = 0`, s.nowMS())
-	return err
-}
-
-func (s *Store) ensureLibraryID() error {
-	var id string
-	err := s.db.QueryRow(`SELECT library_id FROM library_state WHERE singleton_id = 1`).Scan(&id)
-	if err == nil {
-		return nil
+	// Serialize writers before allocating sequences; readers use MVCC snapshots.
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended(current_schema(), 0))`); err != nil {
+		tx.Rollback()
+		return nil, err
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	id, err = newAssetID()
-	if err != nil {
-		return err
-	}
-	_, err = s.db.Exec(`INSERT INTO library_state (singleton_id, library_id) VALUES (1, ?)`, id)
-	return err
+	return tx, nil
 }
 
 func (s *Store) Close() error {
@@ -226,95 +165,9 @@ func (s *Store) BoundRoot() (string, error) {
 	return root, err
 }
 
-func (s *Store) skipDB(full string) bool {
-	for _, suffix := range []string{"", "-wal", "-shm"} {
-		candidate := s.path + suffix
-		if full == candidate {
-			return true
-		}
-		a, err1 := os.Stat(full)
-		b, err2 := os.Stat(candidate)
-		if err1 == nil && err2 == nil && os.SameFile(a, b) {
-			return true
-		}
-	}
-	return false
+func (s *Store) skipCache(full string) bool {
+	return full == s.artworkCache || strings.HasPrefix(full, s.artworkCache+string(os.PathSeparator))
 }
-
-const schema = `
-CREATE TABLE IF NOT EXISTS meta (
-	key   TEXT PRIMARY KEY,
-	value TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS assets (
-	id            TEXT PRIMARY KEY,
-	content_id    TEXT NOT NULL UNIQUE,
-	size          INTEGER NOT NULL,
-	metadata      TEXT NOT NULL DEFAULT '{}',
-	artwork_hash  TEXT,
-	artwork_mime  TEXT,
-	store_checked INTEGER NOT NULL DEFAULT 0,
-	added_at_ms   INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS locations (
-	id       INTEGER PRIMARY KEY,
-	asset_id TEXT NOT NULL REFERENCES assets(id),
-	path     TEXT NOT NULL,
-	present  INTEGER NOT NULL CHECK (present IN (0, 1)),
-	mtime_ns INTEGER NOT NULL DEFAULT 0,
-	UNIQUE (asset_id, path)
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS locations_one_present_path
-	ON locations(path) WHERE present = 1;
-
-CREATE INDEX IF NOT EXISTS assets_artwork_hash ON assets(artwork_hash);
-
-CREATE TABLE IF NOT EXISTS library_state (
-	singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
-	library_id   TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS actions (
-	seq            INTEGER PRIMARY KEY,
-	action_id      TEXT NOT NULL UNIQUE,
-	user_id        TEXT,
-	device_id      TEXT,
-	song_id        TEXT NOT NULL REFERENCES assets(id),
-	action_type    TEXT NOT NULL,
-	occurred_at_ms INTEGER,
-	received_at_ms INTEGER NOT NULL,
-	payload        BLOB NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS analytics (
-	user_id          TEXT NOT NULL,
-	song_id          TEXT NOT NULL REFERENCES assets(id),
-	play_count       INTEGER NOT NULL DEFAULT 0,
-	finished_count   INTEGER NOT NULL DEFAULT 0,
-	skip_count       INTEGER NOT NULL DEFAULT 0,
-	listened_ms      INTEGER NOT NULL DEFAULT 0,
-	last_played_at_ms INTEGER,
-	PRIMARY KEY (user_id, song_id)
-);
-
-CREATE TABLE IF NOT EXISTS liked (
-	id      INTEGER PRIMARY KEY AUTOINCREMENT,
-	user_id TEXT NOT NULL,
-	song_id TEXT NOT NULL REFERENCES assets(id),
-	UNIQUE (user_id, song_id)
-);
-
-CREATE TABLE IF NOT EXISTS sessions (
-	token         TEXT PRIMARY KEY,
-	user_id       TEXT NOT NULL,
-	expires_at_ms INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires_at_ms);
-`
 
 type assetRec struct {
 	id           string
@@ -342,7 +195,7 @@ func (s *Store) Apply(root string, files []Observation) error {
 	if err := validate(files); err != nil {
 		return err
 	}
-	tx, err := s.db.Begin()
+	tx, err := s.beginWrite()
 	if err != nil {
 		return err
 	}
@@ -386,7 +239,7 @@ func (s *Store) Apply(root string, files []Observation) error {
 			}
 			meta := file.meta()
 			hashVal, mimeVal, checkedVal := artworkValues(file)
-			_, err = tx.Exec(`INSERT INTO assets (id, content_id, size, metadata, artwork_hash, artwork_mime, store_checked, added_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, id, file.ContentID, file.Size, meta, hashVal, mimeVal, checkedVal, received)
+			_, err = tx.Exec(`INSERT INTO assets (id, content_id, size, metadata, artwork_hash, artwork_mime, store_checked, added_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, id, file.ContentID, file.Size, meta, hashVal, mimeVal, checkedVal, received)
 			if err != nil {
 				return err
 			}
@@ -401,7 +254,7 @@ func (s *Store) Apply(root string, files []Observation) error {
 				return err
 			}
 			if changed {
-				if _, err := tx.Exec(`UPDATE assets SET metadata = ? WHERE id = ?`, next, asset.id); err != nil {
+				if _, err := tx.Exec(`UPDATE assets SET metadata = $1 WHERE id = $2`, next, asset.id); err != nil {
 					return err
 				}
 				asset.metadata = next
@@ -477,31 +330,31 @@ func dropIgnored(tx *sql.Tx, files []Observation) error {
 	}
 	rows.Close()
 	for _, row := range drop {
-		if _, err := tx.Exec(`DELETE FROM locations WHERE id = ?`, row.id); err != nil {
+		if _, err := tx.Exec(`DELETE FROM locations WHERE id = $1`, row.id); err != nil {
 			return err
 		}
 	}
 	for assetID := range touched {
 		var n int
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM locations WHERE asset_id = ?`, assetID).Scan(&n); err != nil {
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM locations WHERE asset_id = $1`, assetID).Scan(&n); err != nil {
 			return err
 		}
 		if n > 0 {
 			continue
 		}
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM actions WHERE song_id = ?`, assetID).Scan(&n); err != nil {
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM actions WHERE song_id = $1`, assetID).Scan(&n); err != nil {
 			return err
 		}
 		if n > 0 {
 			continue
 		}
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM analytics WHERE song_id = ?`, assetID).Scan(&n); err != nil {
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM analytics WHERE song_id = $1`, assetID).Scan(&n); err != nil {
 			return err
 		}
 		if n > 0 {
 			continue
 		}
-		if _, err := tx.Exec(`DELETE FROM assets WHERE id = ?`, assetID); err != nil {
+		if _, err := tx.Exec(`DELETE FROM assets WHERE id = $1`, assetID); err != nil {
 			return err
 		}
 	}
@@ -513,7 +366,7 @@ func updateMtimes(tx *sql.Tx, files []Observation) error {
 		if !file.WriteMtime {
 			continue
 		}
-		if _, err := tx.Exec(`UPDATE locations SET mtime_ns = ? WHERE path = ? AND present = 1 AND mtime_ns != ?`, file.Mtime, file.Path, file.Mtime); err != nil {
+		if _, err := tx.Exec(`UPDATE locations SET mtime_ns = $1 WHERE path = $2 AND present = 1 AND mtime_ns != $3`, file.Mtime, file.Path, file.Mtime); err != nil {
 			return err
 		}
 	}
@@ -577,7 +430,7 @@ func adoptRetags(tx *sql.Tx, byContent map[string]assetRec, locs map[string][]lo
 		cand := cands[0]
 		meta := cand.file.meta()
 		hashVal, mimeVal, checkedVal := artworkValues(cand.file)
-		_, err := tx.Exec(`UPDATE assets SET content_id = ?, size = ?, metadata = ?, artwork_hash = ?, artwork_mime = ?, store_checked = ? WHERE id = ?`, cand.file.ContentID, cand.file.Size, meta, hashVal, mimeVal, checkedVal, cand.asset.id)
+		_, err := tx.Exec(`UPDATE assets SET content_id = $1, size = $2, metadata = $3, artwork_hash = $4, artwork_mime = $5, store_checked = $6 WHERE id = $7`, cand.file.ContentID, cand.file.Size, meta, hashVal, mimeVal, checkedVal, cand.asset.id)
 		if err != nil {
 			return err
 		}
@@ -598,7 +451,7 @@ func bindRoot(tx *sql.Tx, root string) error {
 	var have string
 	err := tx.QueryRow(`SELECT value FROM meta WHERE key = 'root'`).Scan(&have)
 	if errors.Is(err, sql.ErrNoRows) {
-		_, err = tx.Exec(`INSERT INTO meta (key, value) VALUES ('root', ?)`, root)
+		_, err = tx.Exec(`INSERT INTO meta (key, value) VALUES ('root', $1)`, root)
 		return err
 	}
 	if err != nil {
@@ -650,7 +503,7 @@ func fillArtwork(tx *sql.Tx, asset *assetRec, file Observation) error {
 		return nil
 	}
 	hashVal, mimeVal, checkedVal := artworkValues(file)
-	if _, err := tx.Exec(`UPDATE assets SET artwork_hash = ?, artwork_mime = ?, store_checked = ? WHERE id = ?`, hashVal, mimeVal, checkedVal, asset.id); err != nil {
+	if _, err := tx.Exec(`UPDATE assets SET artwork_hash = $1, artwork_mime = $2, store_checked = $3 WHERE id = $4`, hashVal, mimeVal, checkedVal, asset.id); err != nil {
 		return err
 	}
 	applyArtwork(asset, file)
@@ -736,21 +589,21 @@ func loadLocations(tx *sql.Tx) (map[string][]locationRow, error) {
 func applyPlans(tx *sql.Tx, plans []assetPlan) error {
 	for _, plan := range plans {
 		for _, id := range plan.rec.clear {
-			if _, err := tx.Exec(`UPDATE locations SET present = 0 WHERE id = ?`, id); err != nil {
+			if _, err := tx.Exec(`UPDATE locations SET present = 0 WHERE id = $1`, id); err != nil {
 				return err
 			}
 		}
 	}
 	for _, plan := range plans {
 		for _, id := range plan.rec.remove {
-			if _, err := tx.Exec(`DELETE FROM locations WHERE id = ?`, id); err != nil {
+			if _, err := tx.Exec(`DELETE FROM locations WHERE id = $1`, id); err != nil {
 				return err
 			}
 		}
 	}
 	for _, plan := range plans {
 		for _, mv := range plan.rec.move {
-			_, err := tx.Exec(`UPDATE locations SET path = ?, present = 1 WHERE id = ?`, mv.path, mv.id)
+			_, err := tx.Exec(`UPDATE locations SET path = $1, present = 1 WHERE id = $2`, mv.path, mv.id)
 			if err != nil {
 				return err
 			}
@@ -758,14 +611,14 @@ func applyPlans(tx *sql.Tx, plans []assetPlan) error {
 	}
 	for _, plan := range plans {
 		for _, id := range plan.rec.revive {
-			if _, err := tx.Exec(`UPDATE locations SET present = 1 WHERE id = ?`, id); err != nil {
+			if _, err := tx.Exec(`UPDATE locations SET present = 1 WHERE id = $1`, id); err != nil {
 				return err
 			}
 		}
 	}
 	for _, plan := range plans {
 		for _, p := range plan.rec.create {
-			_, err := tx.Exec(`INSERT INTO locations (asset_id, path, present) VALUES (?, ?, 1)`, plan.assetID, p)
+			_, err := tx.Exec(`INSERT INTO locations (asset_id, path, present) VALUES ($1, $2, 1)`, plan.assetID, p)
 			if err != nil {
 				return err
 			}
@@ -775,7 +628,7 @@ func applyPlans(tx *sql.Tx, plans []assetPlan) error {
 }
 
 func (s *Store) artworkDir() string {
-	return s.path + ".artwork"
+	return s.artworkCache
 }
 
 func (s *Store) artworkPath(hash string) (string, error) {
@@ -981,7 +834,7 @@ func coverForHash(open func(rel string) (io.ReadSeekCloser, error), rel, hash st
 }
 
 func (s *Store) retargetArtwork(old string, art *coverArt, ids []string) error {
-	tx, err := s.db.Begin()
+	tx, err := s.beginWrite()
 	if err != nil {
 		return err
 	}
@@ -991,7 +844,7 @@ func (s *Store) retargetArtwork(old string, art *coverArt, ids []string) error {
 		if id == "" {
 			continue
 		}
-		res, err := tx.Exec(`UPDATE assets SET artwork_hash = ?, artwork_mime = ?, store_checked = 1 WHERE id = ? AND artwork_hash = ?`, art.Hash, art.MIME, id, old)
+		res, err := tx.Exec(`UPDATE assets SET artwork_hash = $1, artwork_mime = $2, store_checked = 1 WHERE id = $3 AND artwork_hash = $4`, art.Hash, art.MIME, id, old)
 		if err != nil {
 			return err
 		}
@@ -1019,7 +872,7 @@ func (s *Store) artworkSources(hash string) (bool, string, []artworkSource, erro
 		SELECT a.id, a.artwork_mime, l.path
 		FROM assets a
 		LEFT JOIN locations l ON l.asset_id = a.id AND l.present = 1
-		WHERE a.artwork_hash = ?
+		WHERE a.artwork_hash = $1
 		ORDER BY l.path`, hash)
 	if err != nil {
 		return false, "", nil, err
@@ -1057,7 +910,7 @@ func (s *Store) PresentPath(songID string) (string, error) {
 	var rel string
 	err := s.db.QueryRow(`
 		SELECT path FROM locations
-		WHERE asset_id = ? AND present = 1
+		WHERE asset_id = $1 AND present = 1
 		ORDER BY path
 		LIMIT 1`, songID).Scan(&rel)
 	if err == nil {
@@ -1067,7 +920,7 @@ func (s *Store) PresentPath(songID string) (string, error) {
 		return "", err
 	}
 	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM assets WHERE id = ?`, songID).Scan(&n); err != nil {
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM assets WHERE id = $1`, songID).Scan(&n); err != nil {
 		return "", err
 	}
 	if n == 0 {

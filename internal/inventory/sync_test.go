@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"opus/internal/testdb"
 	"os"
 	"path/filepath"
 	"testing"
@@ -164,8 +165,8 @@ func assertLiked(t *testing.T, got []string, want ...string) {
 
 func TestServerRestartKeepsAcceptedState(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "inventory.db")
-	s, err := Open(path)
+	path := testdb.URL(t)
+	s, err := Open(path, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +180,7 @@ func TestServerRestartKeepsAcceptedState(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	s, err = Open(path)
+	s, err = Open(path, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,17 +253,11 @@ func TestBootstrapMissesAConcurrentWrite(t *testing.T) {
 	s := newStore(t)
 	apply(t, s, "/music", Observation{Path: "early.mp3", ContentID: "early", Size: 1})
 	s.afterSnapshot = func() {
-		db, err := sql.Open("sqlite", s.path)
+		db, err := sql.Open("pgx", s.databaseURL)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer db.Close()
-		if _, err := db.Exec(`PRAGMA busy_timeout = 5000`); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := db.Exec(`PRAGMA foreign_keys = ON`); err != nil {
-			t.Fatal(err)
-		}
 		if _, err := db.Exec(`INSERT INTO assets (id, content_id, size, metadata) VALUES ('late', 'late', 1, '{}')`); err != nil {
 			t.Fatal(err)
 		}

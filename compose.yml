@@ -1,0 +1,47 @@
+services:
+  opus:
+    build: .
+    image: ${OPUS_IMAGE:-opus:local}
+    # NAS deployments must override this to "no" under a mount-ordered supervisor.
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "${OPUS_BIND_ADDRESS:-127.0.0.1}:${OPUS_PORT:-8080}:8080"
+    environment:
+      OPUS_MUSIC_ROOT: /mnt/music
+      OPUS_DATABASE_URL_FILE: /run/secrets/database-url
+      OPUS_AUTHORIZED_USERS: ${OPUS_AUTHORIZED_USERS:?Set OPUS_AUTHORIZED_USERS}
+      OPUS_OIDC_ISSUER: ${OPUS_OIDC_ISSUER:?Set OPUS_OIDC_ISSUER}
+      OPUS_OIDC_AUDIENCE: ${OPUS_OIDC_AUDIENCE:?Set OPUS_OIDC_AUDIENCE}
+      OPUS_OIDC_REQUIRED_PERMISSION: ${OPUS_OIDC_REQUIRED_PERMISSION:-opus:access}
+      OPUS_OIDC_JWKS_CACHE_SECONDS: ${OPUS_OIDC_JWKS_CACHE_SECONDS:-3600}
+    volumes:
+      - type: bind
+        source: ${OPUS_MUSIC_PATH:?Set OPUS_MUSIC_PATH to an existing mounted directory}
+        target: /mnt/music
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${OPUS_DATABASE_URL_FILE:?Set OPUS_DATABASE_URL_FILE to a protected connection file}
+        target: /run/secrets/database-url
+        read_only: true
+        bind:
+          create_host_path: false
+      - artwork:/var/lib/opus/artwork
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
+    healthcheck:
+      test: [CMD, /app/opus, -healthcheck]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: local
+
+volumes:
+  artwork:
