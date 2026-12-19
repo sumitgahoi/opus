@@ -52,6 +52,9 @@ type Snapshot struct {
 //go:embed migrations/001_initial.sql
 var initialSchema string
 
+//go:embed migrations/002_wishlist.sql
+var wishlistSchema string
+
 // Store is the PostgreSQL inventory. One store belongs to one music folder.
 type Store struct {
 	db           *sql.DB
@@ -110,12 +113,22 @@ func (s *Store) configure() error {
 		if _, err = tx.Exec(initialSchema); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(`INSERT INTO meta (key, value) VALUES ('schema_version', '1')`); err != nil {
+		if _, err = tx.Exec(wishlistSchema); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(`INSERT INTO meta (key, value) VALUES ('schema_version', '2')`); err != nil {
 			return err
 		}
 	} else if err != nil {
 		return err
-	} else if version != "1" {
+	} else if version == "1" {
+		if _, err = tx.Exec(wishlistSchema); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(`UPDATE meta SET value = '2' WHERE key = 'schema_version'`); err != nil {
+			return err
+		}
+	} else if version != "2" {
 		return fmt.Errorf("unsupported inventory schema %s", version)
 	}
 	id, err := newAssetID()

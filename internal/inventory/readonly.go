@@ -33,7 +33,7 @@ func (s *Store) OIDCMigrationRequired() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if version != "1" {
+	if version != "1" && version != "2" {
 		return false, errors.New("unsupported inventory schema")
 	}
 	var exists bool

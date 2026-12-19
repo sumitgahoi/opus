@@ -116,6 +116,15 @@ last_played_at_ms), folded from the log for bootstrap. Recently played
 is not a table; it is a query over play actions when that screen
 exists.
 
+### Wishlist (To Buy)
+
+- Users may maintain a per-user To Buy list keyed by `(user_id, itunes_track_id)` via Bearer-authenticated `GET /wishlist`, `PUT /wishlist/{trackId}`, and `DELETE /wishlist/{trackId}`. Wishlist mutations are separate from the frozen `actions` log because unowned tracks have no `song_id`.
+- Server accept order under the per-schema write advisory lock is the sole cross-device conflict rule.
+- `PUT` and `DELETE` require a durable client-generated `X-Wishlist-Op-Id` header stored in `wishlist_ops (user_id, op_id)`. Replaying an already-accepted `(user_id, op_id)` with the same `(itunes_track_id, op)` returns idempotent success without re-applying the mutation, so a lost response cannot resurrect a fulfilled or remotely deleted item. Reusing an `op_id` with a different `(itunes_track_id, op)` returns `409`.
+- `PUT` checks indexed `asset_itunes_ids` joined with present `locations`; if the track is already available in Opus, Opus records the `op_id`, inserts no wishlist row, and returns `{"alreadyOwned": true}`.
+- During `Scan`, assets that newly appear, become available, or gain/change `itunesTrackId` automatically delete matching `wishlist_items` rows by exact `cnID` inside the same commit transaction.
+- `/to-buy`, `/to-buy/remove`, and `/to-buy/rescan` are LAN/operator maintenance routes under the same ingress boundary as `/inventory.json` and `/rescan`, hardened with strict same-origin and double-submit CSRF checks.
+
 ### Authentication
 
 The deployment supplies a public HTTPS endpoint and ingress controls. `/inventory.json` and `/rescan` are unauthenticated maintenance endpoints exposing catalog paths or triggering scans; restrict them to trusted operators at ingress. They must not be publicly exposed.
