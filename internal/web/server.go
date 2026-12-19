@@ -68,6 +68,9 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /artwork/{hash}", h.artwork)
 	mux.HandleFunc("GET /actions", h.actions)
 	mux.HandleFunc("POST /actions", h.postAction)
+	mux.HandleFunc("GET /wishlist", h.getWishlist)
+	mux.HandleFunc("PUT /wishlist/{trackId}", h.putWishlist)
+	mux.HandleFunc("DELETE /wishlist/{trackId}", h.deleteWishlist)
 	mux.HandleFunc("POST /rescan", h.rescan)
 	return mux
 }
@@ -432,6 +435,98 @@ func (h *Handler) waitForScan() error {
 			return err
 		}
 		<-done
+	}
+}
+
+func (h *Handler) getWishlist(w http.ResponseWriter, r *http.Request) {
+	userID, ok := h.requireUser(w, r)
+	if !ok {
+		return
+	}
+	items, err := h.Store.ListWishlist(userID)
+	if err != nil {
+		log.Printf("wishlist list: %v", err)
+		writeError(w, http.StatusInternalServerError, "wishlist could not be read")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, struct {
+		Items []inventory.WishlistItem `json:"items"`
+	}{Items: items})
+}
+
+func (h *Handler) putWishlist(w http.ResponseWriter, r *http.Request) {
+	userID, ok := h.requireUser(w, r)
+	if !ok {
+		return
+	}
+	trackID, err := strconv.ParseInt(r.PathValue("trackId"), 10, 64)
+	if err != nil || trackID <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid track id")
+		return
+	}
+	var body struct {
+		Title        string `json:"title"`
+		Artist       string `json:"artist"`
+		Album        string `json:"album"`
+		ArtworkURL   string `json:"artworkUrl"`
+		PreviewURL   string `json:"previewUrl"`
+		TrackViewURL string `json:"trackViewUrl"`
+		Region       string `json:"region"`
+		DurationMs   int64  `json:"durationMs"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid wishlist item")
+		return
+	}
+	res, err := h.Store.PutWishlist(userID, inventory.WishlistPutInput{
+		OpID:          r.Header.Get("X-Wishlist-Op-Id"),
+		ItunesTrackID: trackID,
+		Title:         body.Title,
+		Artist:        body.Artist,
+		Album:         body.Album,
+		ArtworkURL:    body.ArtworkURL,
+		PreviewURL:    body.PreviewURL,
+		TrackViewURL:  body.TrackViewURL,
+		Region:        body.Region,
+		DurationMs:    body.DurationMs,
+	})
+	switch {
+	case errors.Is(err, inventory.ErrInvalidWishlist):
+		writeError(w, http.StatusBadRequest, "invalid wishlist item")
+	case errors.Is(err, inventory.ErrOpConflict):
+		writeError(w, http.StatusConflict, "operation conflict")
+	case err != nil:
+		log.Printf("wishlist put: %v", err)
+		writeError(w, http.StatusInternalServerError, "wishlist could not be saved")
+	default:
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, res)
+	}
+}
+
+func (h *Handler) deleteWishlist(w http.ResponseWriter, r *http.Request) {
+	userID, ok := h.requireUser(w, r)
+	if !ok {
+		return
+	}
+	trackID, err := strconv.ParseInt(r.PathValue("trackId"), 10, 64)
+	if err != nil || trackID <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid track id")
+		return
+	}
+	err = h.Store.DeleteWishlist(userID, r.Header.Get("X-Wishlist-Op-Id"), trackID)
+	switch {
+	case errors.Is(err, inventory.ErrInvalidWishlist):
+		writeError(w, http.StatusBadRequest, "invalid wishlist item")
+	case errors.Is(err, inventory.ErrOpConflict):
+		writeError(w, http.StatusConflict, "operation conflict")
+	case err != nil:
+		log.Printf("wishlist delete: %v", err)
+		writeError(w, http.StatusInternalServerError, "wishlist could not be updated")
+	default:
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
