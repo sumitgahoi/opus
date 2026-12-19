@@ -601,7 +601,7 @@ func TestObserveHashesBytes(t *testing.T) {
 	}
 	files, err := observe(root, nil, func(name string) (io.ReadCloser, error) {
 		return os.Open(name)
-	}, nil, nil, nil)
+	}, nil, nil, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}

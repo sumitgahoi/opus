@@ -83,11 +83,24 @@ func scan(root string, store *Store, skip func(string) bool, open func(string) (
 	if err != nil {
 		return err
 	}
-	files, err := observe(root, skip, open, known, store.writeArtwork, covers)
+	backfilled, err := store.itunesIDBackfilled()
 	if err != nil {
 		return err
 	}
-	return store.Apply(root, files)
+	files, err := observe(root, skip, open, known, store.writeArtwork, covers, !backfilled)
+	if err != nil {
+		return err
+	}
+	return store.apply(root, files, !backfilled)
+}
+
+func (s *Store) itunesIDBackfilled() (bool, error) {
+	var val string
+	err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'itunes_id_backfilled'`).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return val == "1", err
 }
 
 func (s *Store) knownPresent() (map[string]knownFile, error) {
@@ -129,7 +142,7 @@ func sameBytes(prev knownFile, mtime int64) bool {
 	return prev.Metadata != "{}"
 }
 
-func observe(root string, skip func(string) bool, open func(string) (io.ReadCloser, error), known map[string]knownFile, save func(*coverArt) error, covers storeCovers) ([]Observation, error) {
+func observe(root string, skip func(string) bool, open func(string) (io.ReadCloser, error), known map[string]knownFile, save func(*coverArt) error, covers storeCovers, backfillIDs bool) ([]Observation, error) {
 	var out []Observation
 	err := filepath.WalkDir(root, func(full string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -204,6 +217,24 @@ func observe(root string, skip func(string) bool, open func(string) (io.ReadClos
 				}
 				obs.ArtworkHash, obs.ArtworkMIME, obs.ArtworkKnown = artworkFields(art, true)
 				obs.StoreChecked = checked
+			}
+			if backfillIDs && storeAudio(rel) && extractItunesTrackID(prev.Metadata) == 0 {
+				rc, err := open(full)
+				if err != nil {
+					return err
+				}
+				var ids storeIDs
+				if rs, ok := rc.(io.ReadSeeker); ok {
+					ids, _ = readStoreIDs(rs, info.Size())
+				}
+				if err := rc.Close(); err != nil {
+					return err
+				}
+				if ids.Track > 0 {
+					if merged, merr := withItunesTrackID(obs.Metadata, ids.Track); merr == nil {
+						obs.Metadata = merged
+					}
+				}
 			}
 			out = append(out, obs)
 			return nil

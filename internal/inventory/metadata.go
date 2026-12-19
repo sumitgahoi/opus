@@ -24,17 +24,18 @@ type coverArt struct {
 // metadataDoc is the device view of a song. Paths and embedded artwork
 // are not included. Empty fields are omitted.
 type metadataDoc struct {
-	Title       string   `json:"title,omitempty"`
-	Artists     []string `json:"artists,omitempty"`
-	Album       string   `json:"album,omitempty"`
-	AlbumArtist string   `json:"albumArtist,omitempty"`
-	Compilation bool     `json:"compilation,omitempty"`
-	TrackNumber int      `json:"trackNumber,omitempty"`
-	DiscNumber  int      `json:"discNumber,omitempty"`
-	Year        int      `json:"year,omitempty"`
-	DurationMs  int64    `json:"durationMs,omitempty"`
-	Codec       string   `json:"codec,omitempty"`
-	Bitrate     int      `json:"bitrate,omitempty"`
+	Title         string   `json:"title,omitempty"`
+	Artists       []string `json:"artists,omitempty"`
+	Album         string   `json:"album,omitempty"`
+	AlbumArtist   string   `json:"albumArtist,omitempty"`
+	Compilation   bool     `json:"compilation,omitempty"`
+	TrackNumber   int      `json:"trackNumber,omitempty"`
+	DiscNumber    int      `json:"discNumber,omitempty"`
+	Year          int      `json:"year,omitempty"`
+	DurationMs    int64    `json:"durationMs,omitempty"`
+	Codec         string   `json:"codec,omitempty"`
+	Bitrate       int      `json:"bitrate,omitempty"`
+	ItunesTrackID int64    `json:"itunesTrackId,omitempty"`
 }
 
 // extractMetadata reads tags and container headers. A file with no
@@ -65,6 +66,16 @@ func extractMetadata(r io.ReadSeeker, size int64) (string, *coverArt, error) {
 		doc.DurationMs = durationMs
 		if size > 0 {
 			doc.Bitrate = int(size * 8 * 1000 / durationMs)
+		}
+	}
+	if _, seekErr := r.Seek(0, io.SeekStart); seekErr == nil {
+		var magic [8]byte
+		if n, err := io.ReadFull(r, magic[:]); err == nil && n == 8 && string(magic[4:8]) == "ftyp" {
+			if _, seekErr := r.Seek(0, io.SeekStart); seekErr == nil {
+				if ids, idErr := readStoreIDs(r, size); idErr == nil && ids.Track > 0 {
+					doc.ItunesTrackID = ids.Track
+				}
+			}
 		}
 	}
 	if doc.empty() {
@@ -150,7 +161,56 @@ func canonicalImageMIME(raw string) string {
 func (d metadataDoc) empty() bool {
 	return d.Title == "" && len(d.Artists) == 0 && d.Album == "" && d.AlbumArtist == "" &&
 		!d.Compilation && d.TrackNumber == 0 && d.DiscNumber == 0 && d.Year == 0 &&
-		d.DurationMs == 0 && d.Codec == "" && d.Bitrate == 0
+		d.DurationMs == 0 && d.Codec == "" && d.Bitrate == 0 && d.ItunesTrackID == 0
+}
+
+func extractItunesTrackID(raw string) int64 {
+	raw = normalizeMetadata(raw)
+	if raw == "{}" {
+		return 0
+	}
+	var doc metadataDoc
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil || doc.ItunesTrackID <= 0 {
+		return 0
+	}
+	return doc.ItunesTrackID
+}
+
+func withItunesTrackID(raw string, trackID int64) (string, error) {
+	if trackID <= 0 {
+		return normalizeMetadata(raw), nil
+	}
+	var doc metadataDoc
+	raw = normalizeMetadata(raw)
+	if raw != "{}" {
+		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+			return "", err
+		}
+	}
+	doc.ItunesTrackID = trackID
+	b, err := json.Marshal(doc)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func sameBaseMetadata(a, b metadataDoc) bool {
+	if a.Title != b.Title || a.Album != b.Album || a.AlbumArtist != b.AlbumArtist ||
+		a.Compilation != b.Compilation || a.TrackNumber != b.TrackNumber ||
+		a.DiscNumber != b.DiscNumber || a.Year != b.Year ||
+		a.DurationMs != b.DurationMs || a.Codec != b.Codec || a.Bitrate != b.Bitrate {
+		return false
+	}
+	if len(a.Artists) != len(b.Artists) {
+		return false
+	}
+	for i := range a.Artists {
+		if a.Artists[i] != b.Artists[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func docFromTag(meta tag.Metadata) metadataDoc {

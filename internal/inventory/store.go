@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -205,6 +206,10 @@ type assetPlan struct {
 // The update commits only after every asset is reconciled, so a failed
 // scan cannot mark files missing halfway through.
 func (s *Store) Apply(root string, files []Observation) error {
+	return s.apply(root, files, false)
+}
+
+func (s *Store) apply(root string, files []Observation, markBackfilled bool) error {
 	if err := validate(files); err != nil {
 		return err
 	}
@@ -256,6 +261,9 @@ func (s *Store) Apply(root string, files []Observation) error {
 			if err != nil {
 				return err
 			}
+			if err := syncAssetItunesID(tx, id, meta); err != nil {
+				return err
+			}
 			asset = assetRec{id: id, contentID: file.ContentID, size: file.Size, metadata: meta, addedAtMs: received}
 			applyArtwork(&asset, file)
 			byContent[file.ContentID] = asset
@@ -268,6 +276,9 @@ func (s *Store) Apply(root string, files []Observation) error {
 			}
 			if changed {
 				if _, err := tx.Exec(`UPDATE assets SET metadata = $1 WHERE id = $2`, next, asset.id); err != nil {
+					return err
+				}
+				if err := syncAssetItunesID(tx, asset.id, next); err != nil {
 					return err
 				}
 				asset.metadata = next
@@ -302,6 +313,13 @@ func (s *Store) Apply(root string, files []Observation) error {
 	}
 	if err := logDeviceChanges(tx, before, after, received); err != nil {
 		return err
+	}
+	if markBackfilled {
+		if _, err := tx.Exec(`
+			INSERT INTO meta (key, value) VALUES ('itunes_id_backfilled', '1')
+			ON CONFLICT (key) DO UPDATE SET value = '1'`); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -447,6 +465,9 @@ func adoptRetags(tx *sql.Tx, byContent map[string]assetRec, locs map[string][]lo
 		if err != nil {
 			return err
 		}
+		if err := syncAssetItunesID(tx, cand.asset.id, meta); err != nil {
+			return err
+		}
 		delete(byContent, cand.asset.contentID)
 		cand.asset.contentID = cand.file.ContentID
 		cand.asset.size = cand.file.Size
@@ -561,9 +582,10 @@ func normalizeMetadata(s string) string {
 	return s
 }
 
-// mergeMetadata keeps stored tags when a later read finds none, and fills
-// them in when the row is still {}. Same bytes with two different tag
-// documents is an error.
+// mergeMetadata keeps stored tags when a later read finds none, fills
+// them in when the row is still {}, and allows one-way itunesTrackId
+// enrichment (0 -> >0) when all other metadata fields are identical.
+// Same bytes with two conflicting tag documents is an error.
 func mergeMetadata(stored, next string) (string, bool, error) {
 	stored = normalizeMetadata(stored)
 	next = normalizeMetadata(next)
@@ -573,7 +595,42 @@ func mergeMetadata(stored, next string) (string, bool, error) {
 	if stored == "{}" {
 		return next, true, nil
 	}
+	var storedDoc, nextDoc metadataDoc
+	if err := json.Unmarshal([]byte(stored), &storedDoc); err != nil {
+		return "", false, fmt.Errorf("metadata changed for unchanged file bytes")
+	}
+	if err := json.Unmarshal([]byte(next), &nextDoc); err != nil {
+		return "", false, fmt.Errorf("metadata changed for unchanged file bytes")
+	}
+	if !sameBaseMetadata(storedDoc, nextDoc) {
+		return "", false, fmt.Errorf("metadata changed for unchanged file bytes")
+	}
+	if storedDoc.ItunesTrackID == 0 && nextDoc.ItunesTrackID > 0 {
+		storedDoc.ItunesTrackID = nextDoc.ItunesTrackID
+		enriched, err := json.Marshal(storedDoc)
+		if err != nil {
+			return "", false, err
+		}
+		return string(enriched), true, nil
+	}
+	if storedDoc.ItunesTrackID > 0 && (nextDoc.ItunesTrackID == 0 || nextDoc.ItunesTrackID == storedDoc.ItunesTrackID) {
+		return stored, false, nil
+	}
 	return "", false, fmt.Errorf("metadata changed for unchanged file bytes")
+}
+
+func syncAssetItunesID(tx *sql.Tx, assetID, metadataJSON string) error {
+	trackID := extractItunesTrackID(metadataJSON)
+	if trackID > 0 {
+		_, err := tx.Exec(`
+			INSERT INTO asset_itunes_ids (asset_id, itunes_track_id)
+			VALUES ($1, $2)
+			ON CONFLICT (asset_id) DO UPDATE SET itunes_track_id = EXCLUDED.itunes_track_id`,
+			assetID, trackID)
+		return err
+	}
+	_, err := tx.Exec(`DELETE FROM asset_itunes_ids WHERE asset_id = $1`, assetID)
+	return err
 }
 
 func loadLocations(tx *sql.Tx) (map[string][]locationRow, error) {
