@@ -25,7 +25,8 @@ type Handler struct {
 	Store *inventory.Store
 	Auth  *auth.Service
 
-	scan func(root string, store *inventory.Store) error
+	scan                  func(root string, store *inventory.Store) error
+	toBuyHoldBetweenReads func()
 
 	mu       sync.Mutex
 	scanning bool

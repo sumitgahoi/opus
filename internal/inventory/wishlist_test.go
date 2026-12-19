@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"errors"
+	"strconv"
 	"testing"
 
 	"opus/internal/testdb"
@@ -111,5 +112,47 @@ func TestWishlistExactCNIDFulfillmentMultiUserAndNoFuzzyMatch(t *testing.T) {
 	}
 	if len(beaItems) != 0 {
 		t.Fatalf("beaItems = %+v; want empty", beaItems)
+	}
+}
+
+func TestWishlistFulfillmentDeletesManyTrackIDsInOneApply(t *testing.T) {
+	store, err := Open(testdb.URL(t), t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	const keepID int64 = 9_001
+	if _, err := store.PutWishlist("ada", sampleWishlistPut("keep", keepID)); err != nil {
+		t.Fatalf("PutWishlist keep: %v", err)
+	}
+	if _, err := store.PutWishlist("bea", sampleWishlistPut("keep-b", keepID)); err != nil {
+		t.Fatalf("PutWishlist keep-b: %v", err)
+	}
+
+	obs := make([]Observation, 0, 1001)
+	for i := 0; i < 1001; i++ {
+		trackID := int64(10_000 + i)
+		id := strconv.FormatInt(trackID, 10)
+		if _, err := store.PutWishlist("ada", sampleWishlistPut("batch-"+id, trackID)); err != nil {
+			t.Fatalf("PutWishlist %d: %v", trackID, err)
+		}
+		obs = append(obs, Observation{
+			Path:      "song-" + id + ".m4a",
+			ContentID: "c-" + id,
+			Size:      500,
+			Metadata:  `{"title":"Song","artists":["Artist"],"itunesTrackId":` + id + `}`,
+		})
+	}
+	if err := store.Apply("", obs); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	adaItems, err := store.ListWishlist("ada")
+	if err != nil || len(adaItems) != 1 || adaItems[0].ItunesTrackID != keepID {
+		t.Fatalf("adaItems = %+v, %v; want only %d", adaItems, err, keepID)
+	}
+	beaItems, err := store.ListWishlist("bea")
+	if err != nil || len(beaItems) != 1 || beaItems[0].ItunesTrackID != keepID {
+		t.Fatalf("beaItems = %+v, %v; want only %d", beaItems, err, keepID)
 	}
 }

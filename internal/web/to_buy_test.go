@@ -153,3 +153,99 @@ func TestToBuyPageCSRFAndAsyncRescanStatus(t *testing.T) {
 		t.Fatalf("expected empty wishlist after remove, got %+v", items)
 	}
 }
+
+func TestToBuyPageKeepsRefreshWhenScanFinishesBetweenStatusAndList(t *testing.T) {
+	store, err := inventory.Open(testdb.URL(t), t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	_, err = store.PutWishlist("ada", inventory.WishlistPutInput{
+		OpID:          "op-race",
+		ItunesTrackID: 901,
+		Title:         "Purchased Song",
+		Artist:        "Artist",
+		TrackViewURL:  "https://music.apple.com/in/album/test/1?i=901",
+		Region:        "IN",
+	})
+	if err != nil {
+		t.Fatalf("PutWishlist: %v", err)
+	}
+
+	h := New(t.TempDir(), store, nil)
+	blockScan := make(chan struct{})
+	h.scan = func(root string, st *inventory.Store) error {
+		<-blockScan
+		return st.Apply("", []inventory.Observation{{
+			Path: "purchased.m4a", ContentID: "c-901", Size: 500,
+			Metadata: `{"title":"Purchased Song","artists":["Artist"],"itunesTrackId":901}`,
+		}})
+	}
+
+	srv := httptest.NewServer(h.Routes())
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	resp, err := noRedirect.Get(srv.URL + "/to-buy")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /to-buy = %v, %v", resp, err)
+	}
+	rawBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	token := extractCSRFToken(t, string(rawBody))
+	var csrfCookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == "opus_to_buy_csrf" {
+			csrfCookie = c
+		}
+	}
+	if csrfCookie == nil {
+		t.Fatal("missing CSRF cookie")
+	}
+
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/to-buy/rescan", strings.NewReader(url.Values{"csrf_token": {token}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "http://"+u.Host)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.AddCookie(csrfCookie)
+	r, err := noRedirect.Do(req)
+	if err != nil || r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("rescan = %v, %v", r, err)
+	}
+	_ = r.Body.Close()
+
+	h.toBuyHoldBetweenReads = func() {
+		close(blockScan)
+		if err := h.waitForScan(); err != nil {
+			t.Errorf("scan: %v", err)
+		}
+		h.toBuyHoldBetweenReads = nil
+	}
+
+	resp, err = noRedirect.Get(srv.URL + "/to-buy")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /to-buy during finish = %v, %v", resp, err)
+	}
+	rawBody, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	html := string(rawBody)
+	if !strings.Contains(html, `http-equiv="refresh"`) {
+		t.Fatalf("completed status was paired with a pre-scan page; missing auto-refresh:\n%s", html)
+	}
+	if strings.Contains(html, "Purchased Song") {
+		t.Fatalf("list was read before scan fulfillment:\n%s", html)
+	}
+
+	resp, err = noRedirect.Get(srv.URL + "/to-buy")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /to-buy after scan = %v, %v", resp, err)
+	}
+	rawBody, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	html = string(rawBody)
+	if strings.Contains(html, "Purchased Song") || strings.Contains(html, `http-equiv="refresh"`) {
+		t.Fatalf("expected fulfilled list without refresh after scan:\n%s", html)
+	}
+}

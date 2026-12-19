@@ -373,8 +373,13 @@ func fulfillWishlist(tx *sql.Tx, before, after map[string]deviceView) error {
 		trackIDs = append(trackIDs, id)
 	}
 	sort.Slice(trackIDs, func(i, j int) bool { return trackIDs[i] < trackIDs[j] })
-	for _, trackID := range trackIDs {
-		if _, err := tx.Exec(`DELETE FROM wishlist_items WHERE itunes_track_id = $1`, trackID); err != nil {
+	const batchSize = 1000
+	for start := 0; start < len(trackIDs); start += batchSize {
+		end := start + batchSize
+		if end > len(trackIDs) {
+			end = len(trackIDs)
+		}
+		if _, err := tx.Exec(`DELETE FROM wishlist_items WHERE itunes_track_id = ANY($1)`, trackIDs[start:end]); err != nil {
 			return err
 		}
 	}

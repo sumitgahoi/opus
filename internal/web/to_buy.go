@@ -205,6 +205,10 @@ func toBuyRedirectTarget(userFilter string) string {
 
 func (h *Handler) toBuyPage(w http.ResponseWriter, r *http.Request) {
 	selectedUser := strings.TrimSpace(r.URL.Query().Get("user"))
+	scanning, scanErr := h.scanStatus()
+	if h.toBuyHoldBetweenReads != nil {
+		h.toBuyHoldBetweenReads()
+	}
 	items, users, err := h.Store.ListAllWishlist(selectedUser)
 	if err != nil {
 		log.Printf("to-buy list: %v", err)
@@ -216,7 +220,6 @@ func (h *Handler) toBuyPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "csrf token error", http.StatusInternalServerError)
 		return
 	}
-	scanning, scanErr := h.scanStatus()
 	rows := make([]toBuyRow, 0, len(items))
 	for _, it := range items {
 		rows = append(rows, toBuyRow{
