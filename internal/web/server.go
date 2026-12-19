@@ -71,6 +71,9 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /wishlist", h.getWishlist)
 	mux.HandleFunc("PUT /wishlist/{trackId}", h.putWishlist)
 	mux.HandleFunc("DELETE /wishlist/{trackId}", h.deleteWishlist)
+	mux.HandleFunc("GET /to-buy", h.toBuyPage)
+	mux.HandleFunc("POST /to-buy/remove", h.toBuyRemove)
+	mux.HandleFunc("POST /to-buy/rescan", h.toBuyRescan)
 	mux.HandleFunc("POST /rescan", h.rescan)
 	return mux
 }

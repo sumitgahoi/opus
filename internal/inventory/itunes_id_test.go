@@ -81,7 +81,7 @@ func TestOneTimeBackfillPopulatesItunesIDAndSkipsSecondOpen(t *testing.T) {
 	if err := store.Apply(cleaned, []Observation{{
 		Path: rel, ContentID: "hash-777", Size: info.Size(),
 		Metadata: `{"title":"PreUpgrade","artists":["Artist"]}`,
-		Mtime: info.ModTime().UnixNano(), WriteMtime: true,
+		Mtime:    info.ModTime().UnixNano(), WriteMtime: true,
 		ArtworkKnown: true, StoreChecked: true,
 	}}); err != nil {
 		t.Fatalf("seed Apply: %v", err)
