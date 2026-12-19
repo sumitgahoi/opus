@@ -314,6 +314,9 @@ func (s *Store) apply(root string, files []Observation, markBackfilled bool) err
 	if err := logDeviceChanges(tx, before, after, received); err != nil {
 		return err
 	}
+	if err := fulfillWishlist(tx, before, after); err != nil {
+		return err
+	}
 	if markBackfilled {
 		if _, err := tx.Exec(`
 			INSERT INTO meta (key, value) VALUES ('itunes_id_backfilled', '1')
